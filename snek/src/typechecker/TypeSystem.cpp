@@ -863,14 +863,11 @@ Type* getArrayType(TypeSystem* types, Type* elementType, uint64_t size, File* fi
 	return type;
 }
 
-Type* createNamedStructType(File* file, StringView name, Struct* declaration, bool isGenericInstance, Type** genericArgs, int numGenericArgs)
+Type* createNamedStructType(File* file, StringView name, Struct* declaration)
 {
 	Type key = {};
 	key.typeKind = TYPE_STRUCT;
 	key.struct_.name = name;
-	key.struct_.isGenericInstance = isGenericInstance;
-	key.struct_.genericArgs = genericArgs;
-	key.struct_.numGenericArgs = numGenericArgs;
 
 	TypeTable* typeTable = &file->typeTable;
 	Arena* arena = &file->arena;
@@ -902,6 +899,37 @@ void resolveNamedStructType(Type* type, int numFields, int numOffsetFields, Type
 	type->struct_.fieldOffsets = copyOffsets(&file->arena, numFields + numOffsetFields, fieldOffsets);
 	type->struct_.parentType = parentType;
 	type->struct_.numVirtuals = numVirtuals;
+}
+
+Type* getGenericStructInstance(File* file, StringView name, Struct* declaration, bool isGenericInstance, Type** genericArgs, int numGenericArgs)
+{
+	Type key = {};
+	key.typeKind = TYPE_STRUCT;
+	key.struct_.name = name;
+	key.struct_.isGenericInstance = isGenericInstance;
+	key.struct_.genericArgs = genericArgs;
+	key.struct_.numGenericArgs = numGenericArgs;
+
+	TypeTable* typeTable = &file->typeTable;
+	Arena* arena = &file->arena;
+
+	bool newType;
+	Type* type = internType(typeTable, key, arena, &newType);
+
+	if (newType)
+	{
+		type->struct_.name = copy(name);
+		type->struct_.declaration = declaration;
+		type->name = createTypeString(arena, "%.*s", name.length, name.ptr);
+
+		char buffer[256] = "";
+		mangleStructType(buffer, type);
+
+		type->mangledName = copy(CreateString(buffer), arena);
+		SnekAssert(type->mangledName.length > 0 && type->mangledName.ptr[0]);
+	}
+
+	return type;
 }
 
 Type* createNamedUnionType(File* file, StringView name, Union* declaration)
@@ -997,16 +1025,32 @@ void resolveAliasType(Type* type, Type* value)
 	type->alias.valueType = value;
 }
 
-StringView mangleFunctionName(TypeSystem* types, StringView name, Type* functionType, File* file, Arena* arena)
+StringView mangleFunctionName(TypeSystem* types, StringView name, Type* functionType, bool isGenericInstance, Type** genericArgs, int numGenericArgs, File* file, Arena* arena)
 {
-	char filePath[256];
-	int len = sprintf(filePath, "%s", file->localPath);
+	char buffer[256];
+	int len = sprintf(buffer, "%s", file->localPath);
 	for (int i = 0; i < len; i++)
 	{
-		if (filePath[i] == '/')
-			filePath[i] = '_';
-		else if (filePath[i] == '.')
-			filePath[i] = '\0';
+		if (buffer[i] == '/')
+			buffer[i] = '_';
+		else if (buffer[i] == '.')
+			buffer[i] = '\0';
 	}
-	return createTypeString(arena, "%s_%.*s_%.*s", filePath, name.length, name.ptr, functionType->mangledName.length, functionType->mangledName.ptr);
+
+	strcat(buffer, "_");
+	strncat(buffer, name.ptr, name.length);
+	strcat(buffer, "_");
+	strncat(buffer, functionType->mangledName.ptr, functionType->mangledName.length);
+
+	if (isGenericInstance)
+	{
+		strcat(buffer, "_gen");
+		sprintf(buffer + strlen(buffer), "%d", numGenericArgs);
+		for (int i = 0; i < numGenericArgs; i++)
+		{
+			mangleType(buffer, genericArgs[i]);
+		}
+	}
+
+	return copy(CreateString(buffer), arena);
 }

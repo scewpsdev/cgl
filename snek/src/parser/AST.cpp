@@ -21,20 +21,26 @@ void initType(TypeNode* type, NodeType nodeType, TypeKind typeKind, int start)
 	type->typeKind = typeKind;
 }
 
-void initSymbolTable(SymbolTable* symbols, int capacity, Arena* arena)
+void initSymbolTable(SymbolTable* symbols, Arena* arena, int initialCapacity)
 {
 	// todo check if power of 2
 
-	symbols->slots = arena->alloc<Symbol>(capacity);
-	symbols->capacity = capacity;
+	symbols->slots = nullptr;
+	symbols->capacity = 0;
 	symbols->count = 0;
 
 	symbols->arena = arena;
+
+	if (initialCapacity > 0)
+	{
+		symbols->slots = arena->alloc<Symbol>(initialCapacity);
+		symbols->capacity = 0;
+	}
 }
 
 static void growSymbolTable(SymbolTable* symbols)
 {
-	int newCapacity = symbols->capacity * 2;
+	int newCapacity = symbols->capacity == 0 ? 8 : symbols->capacity * 2;
 
 	Symbol* newSlots = symbols->arena->alloc<Symbol>(newCapacity);
 
@@ -1532,6 +1538,409 @@ void traverseAST(AST* ast, ASTVisitor_t visitor, void* userPtr)
 	{
 		traverseDeclaration(ast->declarations[i], ast->fileScope, visitor, userPtr);
 	}
+}
+
+static TypeNode* copyType(TypeNode* type, Arena* arena);
+static Expression* copyExpression(Expression* expression, Arena* arena);
+
+static Field* copyField(Field* field, Arena* arena)
+{
+	Field* copy = arena->copy(field);
+	copy->variableType = copyType(field->variableType, arena);
+	for (int i = 0; i < field->numDeclarators; i++)
+	{
+		if (field->declarators[i].value)
+			copy->declarators[i].value = copyExpression(field->declarators[i].value, arena);
+	}
+	return copy;
+}
+
+static Parameter* copyParameter(Parameter* parameter, Arena* arena)
+{
+	Parameter* copy = arena->copy(parameter);
+	copy->paramType = copyType(parameter->paramType, arena);
+	return copy;
+}
+
+static TypeNode* copyType(TypeNode* type, Arena* arena)
+{
+	if (type->type == NODE_PRIMITIVE_TYPE)
+	{
+		return arena->copy(type);
+	}
+	else if (type->type == NODE_NAMED_TYPE)
+	{
+		NamedType* namedType = (NamedType*)type;
+		NamedType* copy = arena->copy(namedType);
+		if (namedType->isGeneric)
+		{
+			for (int i = 0; i < namedType->numGenericArgs; i++)
+			{
+				if (namedType->genericArgs[i])
+					copy->genericArgs[i] = copyType(namedType->genericArgs[i], arena);
+			}
+		}
+		return copy;
+	}
+	else if (type->type == NODE_STRUCT_TYPE)
+	{
+		StructType* structType = (StructType*)type;
+		StructType* copy = arena->copy(structType);
+		for (int i = 0; i < structType->numFields; i++)
+		{
+			if (structType->fields[i])
+				copy->fields[i] = copyField(structType->fields[i], arena);
+		}
+		return copy;
+	}
+	else if (type->type == NODE_UNION_TYPE)
+	{
+		UnionType* unionType = (UnionType*)type;
+		UnionType* copy = arena->copy(unionType);
+		for (int i = 0; i < unionType->numFields; i++)
+		{
+			if (unionType->fields[i])
+				copy->fields[i] = copyField(unionType->fields[i], arena);
+		}
+		return copy;
+	}
+	else if (type->type == NODE_POINTER_TYPE)
+	{
+		PointerType* pointerType = (PointerType*)type;
+		PointerType* copy = arena->copy(pointerType);
+		if (pointerType->elementType)
+			copy->elementType = copyType(pointerType->elementType, arena);
+		return copy;
+	}
+	else if (type->type == NODE_OPTIONAL_TYPE)
+	{
+		OptionalType* optionalType = (OptionalType*)type;
+		OptionalType* copy = arena->copy(optionalType);
+		if (optionalType->elementType)
+			copy->elementType = copyType(optionalType->elementType, arena);
+		return copy;
+	}
+	else if (type->type == NODE_FUNCTION_TYPE)
+	{
+		FunctionType* functionType = (FunctionType*)type;
+		FunctionType* copy = arena->copy(functionType);
+		for (int i = 0; i < functionType->numParams; i++)
+		{
+			if (functionType->params[i])
+				copy->params[i] = copyParameter(functionType->params[i], arena);
+		}
+		if (functionType->returnType)
+		{
+			copy->returnType = copyType(functionType->returnType, arena);
+		}
+		return copy;
+	}
+	else if (type->type == NODE_TUPLE_TYPE)
+	{
+		TupleType* tupleType = (TupleType*)type;
+		TupleType* copy = arena->copy(tupleType);
+		for (int i = 0; i < tupleType->numElementTypes; i++)
+		{
+			if (tupleType->elementTypes[i])
+				copy->elementTypes[i] = copyType(tupleType->elementTypes[i], arena);
+		}
+		return copy;
+	}
+	else if (type->type == NODE_ARRAY_TYPE)
+	{
+		ArrayType* arrayType = (ArrayType*)type;
+		ArrayType* copy = arena->copy(arrayType);
+		if (arrayType->elementType)
+			copy->elementType = copyType(arrayType->elementType, arena);
+		if (arrayType->size)
+			copy->size = copyExpression(arrayType->size, arena);
+		return copy;
+	}
+
+	SnekAssert(false);
+	return nullptr;
+}
+
+static Expression* copyExpression(Expression* expression, Arena* arena)
+{
+	if (expression->type == NODE_INT_LITERAL)
+	{
+		IntLiteral* intLiteral = (IntLiteral*)expression;
+		return arena->copy(intLiteral);
+	}
+	else if (expression->type == NODE_FLOAT_LITERAL)
+	{
+		FloatLiteral* floatLiteral = (FloatLiteral*)expression;
+		return arena->copy(floatLiteral);
+	}
+	else if (expression->type == NODE_STRING_LITERAL)
+	{
+		StringLiteral* stringLiteral = (StringLiteral*)expression;
+		return arena->copy(stringLiteral);
+	}
+	else if (expression->type == NODE_CHAR_LITERAL)
+	{
+		CharLiteral* charLiteral = (CharLiteral*)expression;
+		return arena->copy(charLiteral);
+	}
+	else if (expression->type == NODE_TRUE)
+	{
+		return arena->copy(expression);
+	}
+	else if (expression->type == NODE_FALSE)
+	{
+		return arena->copy(expression);
+	}
+	else if (expression->type == NODE_NULL_LITERAL)
+	{
+		return arena->copy(expression);
+	}
+	else if (expression->type == NODE_IDENTIFIER)
+	{
+		Identifier* identifier = (Identifier*)expression;
+		return arena->copy(identifier);
+	}
+	else if (expression->type == NODE_COMPOUND_EXPRESSION)
+	{
+		CompoundExpression* compound = (CompoundExpression*)expression;
+		CompoundExpression* copy = arena->copy(compound);
+		if (compound->value)
+			copy->value = copyExpression(compound->value, arena);
+		return copy;
+	}
+	else if (expression->type == NODE_EXPRESSION_LIST)
+	{
+		ExpressionList* expressionList = (ExpressionList*)expression;
+		ExpressionList* copy = arena->copy(expressionList);
+		for (int i = 0; i < expressionList->numValues; i++)
+		{
+			if (expressionList->values[i])
+				copy->values[i] = copyExpression(expressionList->values[i], arena);
+		}
+		return copy;
+	}
+	else if (expression->type == NODE_ARRAY_INITIALIZER)
+	{
+		ArrayInitializer* arrayInitializer = (ArrayInitializer*)expression;
+		ArrayInitializer* copy = arena->copy(arrayInitializer);
+		for (int i = 0; i < arrayInitializer->numValues; i++)
+		{
+			if (arrayInitializer->values[i])
+				copy->values[i] = copyExpression(arrayInitializer->values[i], arena);
+		}
+		return copy;
+	}
+	else if (expression->type == NODE_BINARY_OPERATOR)
+	{
+		BinaryOperator* binaryOperator = (BinaryOperator*)expression;
+		BinaryOperator* copy = arena->copy(binaryOperator);
+		if (binaryOperator->left)
+			copy->left = copyExpression(binaryOperator->left, arena);
+		if (binaryOperator->right)
+			copy->right = copyExpression(binaryOperator->right, arena);
+		return copy;
+	}
+	else if (expression->type == NODE_CAST)
+	{
+		Cast* cast = (Cast*)expression;
+		Cast* copy = arena->copy(cast);
+		if (cast->expression)
+			copy->expression = copyExpression(cast->expression, arena);
+		if (cast->targetType)
+			copy->targetType = copyType(cast->targetType, arena);
+		return copy;
+	}
+	else if (expression->type == NODE_SIZEOF)
+	{
+		Sizeof* sizeof_ = (Sizeof*)expression;
+		Sizeof* copy = arena->copy(sizeof_);
+		if (sizeof_->expression)
+			copy->expression = copyExpression(sizeof_->expression, arena);
+		else if (sizeof_->targetType)
+			copy->targetType = copyType(sizeof_->targetType, arena);
+		return copy;
+	}
+	else if (expression->type == NODE_UNARY_OPERATOR)
+	{
+		UnaryOperator* unaryOperator = (UnaryOperator*)expression;
+		UnaryOperator* copy = arena->copy(unaryOperator);
+		if (unaryOperator->operand)
+			copy->operand = copyExpression(unaryOperator->operand, arena);
+		return copy;
+	}
+	else if (expression->type == NODE_FUNCTION_CALL)
+	{
+		FunctionCall* functionCall = (FunctionCall*)expression;
+		FunctionCall* copy = arena->copy(functionCall);
+		if (functionCall->expression)
+			copy->expression = copyExpression(functionCall->expression, arena);
+		for (int i = 0; i < functionCall->numArgs; i++)
+		{
+			if (functionCall->args[i])
+				copy->args[i] = copyExpression(functionCall->args[i], arena);
+		}
+		return copy;
+	}
+	else if (expression->type == NODE_ARRAY_SUBSCRIPT)
+	{
+		ArraySubscript* arraySubscript = (ArraySubscript*)expression;
+		ArraySubscript* copy = arena->copy(arraySubscript);
+		if (arraySubscript->operand)
+			copy->operand = copyExpression(arraySubscript->operand, arena);
+		if (arraySubscript->arg)
+			copy->arg = copyExpression(arraySubscript->arg, arena);
+		return copy;
+	}
+	else if (expression->type == NODE_MEMBER_ACCESS)
+	{
+		MemberAccess* memberAccess = (MemberAccess*)expression;
+		MemberAccess* copy = arena->copy(memberAccess);
+		if (memberAccess->operand)
+			copy->operand = copyExpression(memberAccess->operand, arena);
+		return copy;
+	}
+	else if (expression->type == NODE_TERNARY_CONDITION)
+	{
+		TernaryCondition* ternaryCondition = (TernaryCondition*)expression;
+		TernaryCondition* copy = arena->copy(ternaryCondition);
+		if (ternaryCondition->condition)
+			copy->condition = copyExpression(ternaryCondition->condition, arena);
+		if (ternaryCondition->then)
+			copy->then = copyExpression(ternaryCondition->then, arena);
+		if (ternaryCondition->else_)
+			copy->else_ = copyExpression(ternaryCondition->else_, arena);
+		return copy;
+	}
+
+	SnekAssert(false);
+	return nullptr;
+}
+
+static Statement* copyStatement(Statement* statement, Arena* arena)
+{
+	if (statement->type == NODE_BLOCK_STATEMENT)
+	{
+		BlockStatement* block = (BlockStatement*)statement;
+		BlockStatement* copy = arena->copy(block);
+		for (int i = 0; i < block->numStatements; i++)
+		{
+			if (block->statements[i])
+				copy->statements[i] = copyStatement(block->statements[i], arena);
+		}
+		return copy;
+	}
+	else if (statement->type == NODE_IF)
+	{
+		If* if_ = (If*)statement;
+		If* copy = arena->copy(if_);
+		if (if_->condition)
+			copy->condition = copyExpression(if_->condition, arena);
+		if (if_->then)
+			copy->then = copyStatement(if_->then, arena);
+		if (if_->else_)
+			copy->else_ = copyStatement(if_->else_, arena);
+		return copy;
+	}
+	else if (statement->type == NODE_WHILE)
+	{
+		While* while_ = (While*)statement;
+		While* copy = arena->copy(while_);
+		if (while_->condition)
+			copy->condition = copyExpression(while_->condition, arena);
+		if (while_->then)
+			copy->then = copyStatement(while_->then, arena);
+		return copy;
+	}
+	else if (statement->type == NODE_FOR)
+	{
+		For* for_ = (For*)statement;
+		For* copy = arena->copy(for_);
+		if (for_->startValue)
+			copy->startValue = copyExpression(for_->startValue, arena);
+		if (for_->compareValue)
+			copy->compareValue = copyExpression(for_->compareValue, arena);
+		if (for_->body)
+			copy->body = copyStatement(for_->body, arena);
+		return copy;
+	}
+	else if (statement->type == NODE_RETURN)
+	{
+		Return* return_ = (Return*)statement;
+		Return* copy = arena->copy(return_);
+		if (return_->value)
+			copy->value = copyExpression(return_->value, arena);
+		return copy;
+	}
+	else if (statement->type == NODE_DEFER)
+	{
+		Defer* defer = (Defer*)statement;
+		Defer* copy = arena->copy(defer);
+		if (defer->body)
+			copy->body = copyStatement(defer->body, arena);
+		return copy;
+	}
+	else if (statement->type == NODE_VARIABLE_DECLARATION)
+	{
+		VariableDeclaration* variableDeclaration = (VariableDeclaration*)statement;
+		VariableDeclaration* copy = arena->copy(variableDeclaration);
+		if (variableDeclaration->variableType)
+			copy->variableType = copyType(variableDeclaration->variableType, arena);
+		for (int i = 0; i < variableDeclaration->numDeclarators; i++)
+		{
+			if (variableDeclaration->declarators[i].value)
+				copy->declarators[i].value = copyExpression(variableDeclaration->declarators[i].value, arena);
+		}
+		return copy;
+	}
+	else if (statement->type == NODE_ASSIGNMENT)
+	{
+		Assignment* assignment = (Assignment*)statement;
+		Assignment* copy = arena->copy(assignment);
+		if (assignment->expression)
+			copy->expression = copyExpression(assignment->expression, arena);
+		if (assignment->value)
+			copy->value = copyExpression(assignment->value, arena);
+		return copy;
+	}
+	else if (statement->type == NODE_EXPRESSION_STATEMENT)
+	{
+		ExpressionStatement* expression = (ExpressionStatement*)statement;
+		ExpressionStatement* copy = arena->copy(expression);
+		if (expression->expression)
+			copy->expression = copyExpression(expression->expression, arena);
+		return copy;
+	}
+
+	SnekAssert(false);
+	return nullptr;
+}
+
+Function* copyFunction(Function* function, Arena* arena)
+{
+	Function* copy = arena->copy(function);
+
+	if (function->returnType)
+	{
+		copy->returnType = copyType(function->returnType, arena);
+	}
+
+	for (int i = 0; i < function->numParams; i++)
+	{
+		copy->params[i] = copyParameter(function->params[i], arena);
+	}
+	if (function->value)
+	{
+		copy->value = copyExpression(function->value, arena);
+	}
+	else
+	{
+		for (int i = 0; i < function->numStatements; i++)
+		{
+			copy->statements[i] = copyStatement(function->statements[i], arena);
+		}
+	}
+
+	return copy;
 }
 
 void getLocalPathFromModuleName(char* path, StringView* parts, int numParts)

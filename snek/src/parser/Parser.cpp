@@ -511,6 +511,8 @@ static TypeNode* parseBasicType(Parser* parser, bool identifierAfter)
 			
 			expectToken(parser, '>');
 
+			end = parser->lastTokenEnd;
+
 			type->genericArgs = copyFromScratchBuffer<TypeNode*>(parser, mark, &type->numGenericArgs);
 
 			parser->scratch->release(mark);
@@ -1225,6 +1227,11 @@ static OperatorType parsePostfixOperatorType(Parser* parser)
 		nextToken(parser);
 		return OPERATOR_ARRAY_SUBSCRIPT;
 	}
+	else if (token.type == '<')
+	{
+		nextToken(parser);
+		return OPERATOR_GENERIC;
+	}
 	else
 	{
 		Token token2 = peekToken(parser, 1);
@@ -1413,6 +1420,41 @@ Expression* parsePostfixOperator(Parser* parser, int precedence)
 					expression = subscript;
 
 				}
+			}
+			else if (operatorType == OPERATOR_GENERIC)
+			{
+				int mark = parser->scratch->mark();
+
+				bool next = !nextIs(parser, '>');
+				while (hasNext(parser) && next)
+				{
+					TypeNode* arg = parseType(parser, false);
+					parser->scratch->add(arg);
+
+					next = nextIs(parser, ',');
+					if (next) nextToken(parser); // ,
+				}
+
+				if (!nextIs(parser, '>'))
+				{
+					rewind(parser, start);
+					parser->scratch->release(mark);
+					break;
+				}
+
+				nextToken(parser); // >
+
+				GenericOperator* genericOperator = parser->arena->alloc<GenericOperator>();
+				initNode((Node*)genericOperator, NODE_GENERIC_OPERATOR, expression->start);
+				genericOperator->expression = expression;
+
+				genericOperator->genericArgs = copyFromScratchBuffer<TypeNode*>(parser, mark, &genericOperator->numGenericArgs);
+
+				genericOperator->end = parser->lastTokenEnd;
+
+				parser->scratch->release(mark);
+
+				expression = genericOperator;
 			}
 			else if (operatorType == OPERATOR_MEMBER_ACCESS)
 			{
@@ -2459,6 +2501,47 @@ Function* parseFunction(Parser* parser, uint32_t storage, int start)
 	Token identifier;
 	expectToken(parser, TOKEN_IDENTIFIER, &identifier);
 	function->name = getTokenString(identifier, parser->file);
+
+	if (nextIs(parser, '<'))
+	{
+		nextToken(parser); // <
+
+		function->isGeneric = true;
+
+		int mark = parser->scratch->mark();
+
+		bool next = !nextIs(parser, '>');
+		while (hasNext(parser) && next)
+		{
+			Token identifier;
+			if (nextIs(parser, TOKEN_IDENTIFIER, &identifier))
+			{
+				nextToken(parser);
+
+				GenericTypeArgument* genericArg = parser->arena->alloc<GenericTypeArgument>();
+				initNode((Node*)genericArg, NODE_GENERIC_TYPE_ARGUMENT, parser->cursor);
+
+				genericArg->name = getTokenString(identifier, parser->file);
+				parser->scratch->add(genericArg);
+
+				genericArg->end = parser->cursor;
+
+				next = nextIs(parser, ',');
+				if (next) nextToken(parser);
+			}
+			else
+			{
+				StringView tokenStr = getTokenString(identifier, parser->file);
+				error(parser, getSourceLocation(parser), "Identifier expected, got '%.*s'", tokenStr.length, tokenStr.ptr);
+			}
+		}
+
+		expectToken(parser, '>');
+
+		function->genericArgs = copyFromScratchBuffer<GenericTypeArgument*>(parser, mark, &function->numGenericArgs);
+
+		parser->scratch->release(mark);
+	}
 
 	if (expectToken(parser, '('))
 	{

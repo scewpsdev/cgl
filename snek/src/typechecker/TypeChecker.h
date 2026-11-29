@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 #include "utils/StringView.h"
 
 
@@ -41,3 +43,5 @@ void typeCheckFunctions(TypeChecker* tc, File* file);
 
 Type* unwrapType(Type* type);
 int getFieldIndex(TypeChecker* tc, Type* operandType, StringView name, Expression* operand);
+
+uint64_t hashGenericArgs(Type** genericArgs, int numGenericArgs);

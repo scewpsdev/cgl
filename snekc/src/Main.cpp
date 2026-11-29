@@ -256,7 +256,7 @@ static void initCompiler(Compiler* compiler, int argc, const char* argv[])
 
 	{
 		compiler->globalScope = compiler->arena.alloc<Scope>();
-		initSymbolTable(&compiler->globalScope->symbols, 1024, &compiler->arena);
+		initSymbolTable(&compiler->globalScope->symbols, &compiler->arena, 1024);
 	}
 
 	initCodegen(&compiler->codegen, &compiler->types, &compiler->arena, compiler->globalScope, getOutPath("amalgamated"));

@@ -137,8 +137,10 @@ Type* getAnonymousUnionType(TypeSystem* types, int numElements, Type** fieldType
 Type* getFunctionType(TypeSystem* types, Type* returnType, int numParams, Type** paramTypes, bool variadic, File* file);
 Type* getArrayType(TypeSystem* types, Type* elementType, uint64_t size, File* file);
 
-Type* createNamedStructType(File* file, StringView name, Struct* declaration, bool isGenericInstance, Type** genericArgs, int numGenericArgs);
+Type* createNamedStructType(File* file, StringView name, Struct* declaration);
 void resolveNamedStructType(Type* type, int numFields, int numOffsetFields, Type** fieldTypes, StringView* fieldNames, int* fieldOffsets, Type* parentType, int numVirtuals, File* file);
+
+Type* getGenericStructInstance(File* file, StringView name, Struct* declaration, bool isGenericInstance, Type** genericArgs, int numGenericArgs);
 
 Type* createNamedUnionType(File* file, StringView name, Union* declaration);
 void resolveNamedUnionType(Type* type, int numFields, Type** fieldTypes, StringView* fieldNames, File* file);
@@ -148,4 +150,4 @@ Type* createEnumType(File* file, StringView name, Type* valueType, Enum* declara
 Type* createAliasType(File* file, StringView name, Typedef* declaration);
 void resolveAliasType(Type* type, Type* value);
 
-StringView mangleFunctionName(TypeSystem* types, StringView name, Type* functionType, File* file, Arena* arena);
+StringView mangleFunctionName(TypeSystem* types, StringView name, Type* functionType, bool isGenericInstance, Type** genericArgs, int numGenericArgs, File* file, Arena* arena);

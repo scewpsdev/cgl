@@ -4,6 +4,7 @@
 #include "TypeKind.h"
 #include "utils/Arena.h"
 #include "utils/StringView.h"
+#include "utils/HashTable.h"
 #include "codegen/Value.h"
 
 #include <stdint.h>
@@ -48,6 +49,7 @@ enum NodeType : uint8_t
 	NODE_FUNCTION_CALL,
 	NODE_ARRAY_SUBSCRIPT,
 	NODE_ARRAY_SLICE,
+	NODE_GENERIC_OPERATOR,
 	NODE_MEMBER_ACCESS,
 	NODE_IMPLICIT_ENUM_MEMBER,
 	NODE_TERNARY_CONDITION,
@@ -269,6 +271,10 @@ struct Identifier : Expression
 	Symbol* resolvedSymbol;
 	SymbolHandle resolvedSymbolHandle;
 	int functionOverloadID;
+
+	bool isGeneric;
+	Type** genericArgs;
+	int numGenericArgs;
 };
 
 struct CompoundExpression : Expression
@@ -296,6 +302,7 @@ enum OperatorType : uint8_t
 	OPERATOR_DECREMENT_POSTFIX,
 	OPERATOR_FUNCTION_CALL,
 	OPERATOR_ARRAY_SUBSCRIPT,
+	OPERATOR_GENERIC,
 	OPERATOR_MEMBER_ACCESS,
 
 	OPERATOR_INCREMENT_PREFIX,
@@ -388,6 +395,14 @@ struct ArraySlice : Expression
 	Expression* low, * high;
 };
 
+struct GenericOperator : Expression
+{
+	Expression* expression;
+
+	TypeNode** genericArgs;
+	int numGenericArgs;
+};
+
 struct MemberAccess : Expression
 {
 	Expression* operand;
@@ -399,6 +414,10 @@ struct MemberAccess : Expression
 	int functionOverloadID;
 	Value memberFunctionInstance;
 	FileHandle functionNameSpace;
+
+	bool isGeneric;
+	Type** genericArgs;
+	int numGenericArgs;
 };
 
 struct ImplicitEnumMember : Expression
@@ -590,6 +609,10 @@ struct Function : NodeBase
 	int numParams;
 	TypeNode* returnType;
 
+	bool isGeneric;
+	GenericTypeArgument** genericArgs;
+	int numGenericArgs;
+
 	bool hasBody;
 	Statement** statements;
 	int numStatements;
@@ -598,6 +621,8 @@ struct Function : NodeBase
 	Type* functionType;
 	StringView mangledName;
 	Symbol* symbol;
+
+	HashTable<Function*> genericInstances;
 
 	Scope* scope;
 };
@@ -659,6 +684,7 @@ struct Node
 		FunctionCall functionCall;
 		ArraySubscript arraySubscript;
 		ArraySlice arraySlice;
+		GenericOperator genericOperator;
 		MemberAccess memberAccess;
 		ImplicitEnumMember implicitEnumMember;
 		TernaryCondition ternaryCondition;
@@ -766,7 +792,7 @@ typedef bool(*ASTVisitor_t)(Node* nodeRef, Scope* scope, void* userPtr);
 void initNode(Node* node, NodeType type, int start);
 void initType(TypeNode* type, NodeType nodeType, TypeKind typeKind, int start);
 
-void initSymbolTable(SymbolTable* symbols, int capacity, Arena* arena);
+void initSymbolTable(SymbolTable* symbols, Arena* arena, int initialCapacity = 0);
 Symbol* insertSymbol(SymbolTable* symbols, StringView identifier, SymbolType type, Node* declaration, FileHandle file);
 Symbol* lookupSymbol(SymbolTable* symbols, StringView identifier, SymbolType type);
 Symbol* lookupSymbol(SymbolTable* symbols, uint32_t h, SymbolType type);
@@ -788,5 +814,7 @@ void resetExpression(Expression** ref);
 void resetAST(AST* ast);
 
 void traverseAST(AST* ast, ASTVisitor_t visitor, void* userPtr);
+
+Function* copyFunction(Function* function, Arena* arena);
 
 void getLocalPathFromModuleName(char* path, StringView* parts, int numParts);

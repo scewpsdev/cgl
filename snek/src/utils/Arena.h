@@ -32,6 +32,14 @@ struct Arena
 	{
 		return (T*)alloc(count * sizeof(T));
 	}
+
+	template<typename T>
+	T* copy(T* buffer, int count = 1)
+	{
+		T* newBuffer = alloc<T>(count);
+		memcpy(newBuffer, buffer, count * sizeof(T));
+		return newBuffer;
+	}
 };
 
 

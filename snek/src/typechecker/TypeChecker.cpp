@@ -23,7 +23,7 @@ static Scope* pushScope(TypeChecker* tc, Scope* scope = nullptr)
 		scope = tc->arena->alloc<Scope>();
 		scope->parent = tc->currentScope;
 
-		initSymbolTable(&scope->symbols, 16, tc->arena);
+		initSymbolTable(&scope->symbols, tc->arena);
 	}
 
 	SnekAssert(scope->parent != scope);
@@ -429,7 +429,7 @@ void symbolCollection(TypeChecker* tc, File* file)
 			if (struct_->name.length)
 			{
 				if (!struct_->isGeneric)
-					struct_->structType = createNamedStructType(file, struct_->name, struct_, false, nullptr, 0);
+					struct_->structType = createNamedStructType(file, struct_->name, struct_);
 				struct_->symbol = insertSymbol(&tc->currentScope->symbols, struct_->name, SYMBOL_TYPE, declaration, file->handle);
 			}
 
@@ -545,6 +545,7 @@ void symbolCollection(TypeChecker* tc, File* file)
 }
 
 static void resolveStructType(TypeChecker* tc, Type* structType, Struct* struct_);
+static Type* resolveFunctionType(TypeChecker* tc, Function* function, File* file);
 
 static Type* instantiateGenericType(TypeChecker* tc, Struct* struct_, Type** genericArgs, int numGenericArgs)
 {
@@ -556,12 +557,32 @@ static Type* instantiateGenericType(TypeChecker* tc, Struct* struct_, Type** gen
 		symbol->genericArgValue = genericArgs[i];
 	}
 
-	Type* structType = createNamedStructType(tc->file, struct_->name, struct_, true, genericArgs, numGenericArgs);
+	Type* structType = getGenericStructInstance(tc->file, struct_->name, struct_, true, genericArgs, numGenericArgs);
 	resolveStructType(tc, structType, struct_);
 
 	popScope(tc);
 
 	return structType;
+}
+
+static Type* getGenericFunctionType(TypeChecker* tc, Function* function, Type** genericArgs, int numGenericArgs)
+{
+	// todo cache the type using generic args hash
+
+	Scope* genericScope = pushScope(tc);
+
+	for (int i = 0; i < numGenericArgs; i++)
+	{
+		Symbol* symbol = insertSymbol(&genericScope->symbols, function->genericArgs[i]->name, SYMBOL_TYPE, (Node*)function->genericArgs[i], tc->file->handle);
+		symbol->genericArgValue = genericArgs[i];
+	}
+
+	Type* functionType = resolveFunctionType(tc, function, tc->file);
+	// Type* functionType = getGenericFunctionType(tc, function, tc->file);
+
+	popScope(tc);
+
+	return functionType;
 }
 
 static Type* resolveType(TypeChecker* tc, TypeNode* type)
@@ -1342,7 +1363,223 @@ static Type* getFunctionParamType(Type* functionType, int idx)
 	return paramType;
 }
 
-static void selectFunctionOverload(TypeChecker* tc, FunctionSet* functionSet, int numArgs, Expression** args, bool isMemberCall, int& bestOverload, bool& ambiguous)
+static void resolveStatement(TypeChecker* tc, Statement* statement);
+
+static Function* instantiateGenericFunction(TypeChecker* tc, Function* function, Type** genericArgs, int numGenericArgs)
+{
+	Function* copy = copyFunction(function, tc->arena);
+	copy->isGeneric = false;
+	copy->genericInstances = {};
+	copy->functionType = nullptr;
+	copy->mangledName = {};
+	copy->symbol = nullptr;
+	copy->scope = nullptr;
+
+	Function* lastFunction = tc->currentFunction;
+	tc->currentFunction = copy;
+
+	Scope* lastScope = tc->currentScope;
+	copy->scope = pushScope(tc);
+	copy->scope->parent = tc->file->ast.fileScope;
+
+	for (int i = 0; i < numGenericArgs; i++)
+	{
+		Symbol* symbol = insertSymbol(&copy->scope->symbols, function->genericArgs[i]->name, SYMBOL_TYPE, (Node*)function->genericArgs[i], tc->file->handle);
+		symbol->genericArgValue = genericArgs[i];
+	}
+
+	Type* functionType = getGenericFunctionType(tc, function, genericArgs, numGenericArgs);
+
+	copy->functionType = functionType;
+	copy->mangledName = mangleFunctionName(tc->types, function->name, functionType, true, genericArgs, numGenericArgs, tc->file, tc->arena);
+
+	for (int i = 0; i < copy->numParams; i++)
+	{
+		insertSymbol(&copy->scope->symbols, copy->params[i]->name, SYMBOL_VARIABLE, (Node*)copy->params[i], tc->file->handle);
+	}
+
+	for (int i = 0; i < copy->numStatements; i++)
+	{
+		resolveStatement(tc, copy->statements[i]);
+	}
+
+	popScope(tc);
+	tc->currentScope = lastScope;
+	tc->currentFunction = lastFunction;
+
+	return copy;
+}
+
+static int getGenericArgIndex(Function* function, StringView name)
+{
+	SnekAssert(function->isGeneric);
+	for (int i = 0; i < function->numGenericArgs; i++)
+	{
+		if (compareString(function->genericArgs[i]->name, name))
+			return i;
+	}
+	return -1;
+}
+
+static bool typeInferMatch(TypeNode* paramType, Type* argType, Function* function, Type** inferredGenericArgs)
+{
+	if (paramType->type == NODE_NAMED_TYPE)
+	{
+		NamedType* namedType = (NamedType*)paramType;
+		if (namedType->isGeneric)
+		{
+			if (argType->typeKind == TYPE_STRUCT)
+			{
+				if (argType->struct_.isGenericInstance)
+				{
+					if (argType->struct_.numGenericArgs == namedType->numGenericArgs)
+					{
+						for (int i = 0; i < argType->struct_.numGenericArgs; i++)
+						{
+							if (!typeInferMatch(namedType->genericArgs[i], argType->struct_.genericArgs[i], function, inferredGenericArgs))
+								return false;
+						}
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+		else
+		{
+			int genericArgIdx = getGenericArgIndex(function, namedType->name);
+			if (genericArgIdx != -1)
+			{
+				if (inferredGenericArgs[genericArgIdx] && !compareTypes(inferredGenericArgs[genericArgIdx], argType))
+				{
+					// error
+					return false;
+				}
+				inferredGenericArgs[genericArgIdx] = argType;
+				return true;
+			}
+			return true;
+		}
+	}
+	else if (paramType->type == NODE_POINTER_TYPE)
+	{
+		PointerType* pointerType = (PointerType*)paramType;
+		if (argType->typeKind == TYPE_POINTER)
+		{
+			return typeInferMatch(pointerType->elementType, argType->pointer.elementType, function, inferredGenericArgs);
+		}
+		return false;
+	}
+	else if (paramType->type == NODE_REFERENCE_TYPE)
+	{
+		ReferenceType* referenceType = (ReferenceType*)paramType;
+		if (argType->typeKind == TYPE_REFERENCE)
+		{
+			return typeInferMatch(referenceType->elementType, argType->reference.elementType, function, inferredGenericArgs);
+		}
+		return false;
+	}
+	else if (paramType->type == NODE_OPTIONAL_TYPE)
+	{
+		OptionalType* optionalType = (OptionalType*)paramType;
+		if (argType->typeKind == TYPE_OPTIONAL)
+		{
+			return typeInferMatch(optionalType->elementType, argType->optional.elementType, function, inferredGenericArgs);
+		}
+		return false;
+	}
+	else if (paramType->type == NODE_FUNCTION_TYPE)
+	{
+		FunctionType* functionType = (FunctionType*)paramType;
+		if (argType->typeKind == TYPE_FUNCTION)
+		{
+			if (functionType->numParams != argType->function.numParams)
+				return false;
+			for (int i = 0; i < functionType->numParams; i++)
+			{
+				if (!typeInferMatch(functionType->params[i]->paramType, argType->function.paramTypes[i], function, inferredGenericArgs))
+					return false;
+			}
+			if ((functionType->returnType != nullptr) != (argType->function.returnType != nullptr))
+				return false;
+			if (functionType->returnType && argType->function.returnType)
+			{
+				return typeInferMatch(functionType->returnType, argType->function.returnType, function, inferredGenericArgs);
+			}
+			return true;
+		}
+		return false;
+	}
+	else if (paramType->type == NODE_TUPLE_TYPE)
+	{
+		TupleType* tupleType = (TupleType*)paramType;
+		if (argType->typeKind == TYPE_STRUCT)
+		{
+			if (tupleType->numElementTypes != argType->struct_.numFields)
+				return false;
+			for (int i = 0; i < tupleType->numElementTypes; i++)
+			{
+				if (!typeInferMatch(tupleType->elementTypes[i], argType->struct_.fieldTypes[i], function, inferredGenericArgs))
+					return false;
+			}
+
+			return true;
+		}
+		return false;
+	}
+	else if (paramType->type == NODE_ARRAY_TYPE)
+	{
+		ArrayType* arrayType = (ArrayType*)paramType;
+		if (argType->typeKind == TYPE_ARRAY)
+		{
+			if ((arrayType->size != nullptr) != (argType->array.size != 0))
+				return false;
+			return typeInferMatch(arrayType->elementType, argType->array.elementType, function, inferredGenericArgs);
+		}
+		return false;
+	}
+	else
+	{
+		SnekAssert(false);
+		return false;
+	}
+}
+
+static bool typeInferGenericFunctionArgs(TypeChecker* tc, Function* function, Expression** args, int numArgs, bool isMemberCall, Type** inferredGenericArgs)
+{
+	for (int i = 0; i < function->numParams; i++)
+	{
+		TypeNode* paramType = function->params[i]->paramType;
+		Type* argType = args[i]->inferredType;
+		if (isMemberCall && i == 0 && isLValue(tc->globalScope, args[0]))
+			argType = getPointerType(tc->types, argType, tc->file);
+		if (!typeInferMatch(paramType, argType, function, inferredGenericArgs))
+			return false;
+	}
+
+	for (int i = 0; i < function->numGenericArgs; i++)
+	{
+		if (!inferredGenericArgs[i])
+		{
+			// error
+			return false;
+		}
+	}
+
+	return true;
+}
+
+uint64_t hashGenericArgs(Type** genericArgs, int numGenericArgs)
+{
+	uint64_t h = 14695981039346656037ULL; // FNV offset basis
+
+	for (int i = 0; i < numGenericArgs; i++)
+		h = (h ^ genericArgs[i]->hash) * 1099511628211ULL;
+
+	return h;
+}
+
+static void selectFunctionOverload(TypeChecker* tc, FunctionSet* functionSet, int numArgs, Expression** args, bool isMemberCall, bool isGeneric, Type** genericArgs, int numGenericArgs, int& bestOverload, bool& ambiguous)
 {
 	int bestScore = 9999;
 
@@ -1350,6 +1587,23 @@ static void selectFunctionOverload(TypeChecker* tc, FunctionSet* functionSet, in
 	{
 		Function* function = functionSet->overloads[i].declaration;
 		Type* functionType = function->functionType;
+
+		if (isGeneric && !function->isGeneric)
+			continue;
+		else if (isGeneric && function->isGeneric)
+			functionType = getGenericFunctionType(tc, function, genericArgs, numGenericArgs);
+		else if (!isGeneric && function->isGeneric)
+		{
+			Type* inferredGenericArgs[64] = {};
+			if (typeInferGenericFunctionArgs(tc, function, args, numArgs, isMemberCall, inferredGenericArgs))
+			{
+				functionType = getGenericFunctionType(tc, function, inferredGenericArgs, function->numGenericArgs);
+			}
+			else
+			{
+				continue;
+			}
+		}
 
 		// function has not been resolved yet, eg while evaluating inline function return expressions
 		if (!functionType)
@@ -1374,9 +1628,12 @@ static void selectFunctionOverload(TypeChecker* tc, FunctionSet* functionSet, in
 
 			int score = argScore(tc, argType, paramType, args[j]);
 
-			if (j == 0 && isMemberCall && isLValue(tc->globalScope, args[j]) && paramType->typeKind == TYPE_POINTER && compareTypes(argType, paramType->pointer.elementType))
+			if (j == 0 && isMemberCall)
 			{
-				score = 0;
+				if (isLValue(tc->globalScope, args[j]) && paramType->typeKind == TYPE_POINTER && compareTypes(argType, paramType->pointer.elementType))
+					score = 0;
+				else
+					score = 999;
 			}
 
 			if (score > 4)
@@ -1409,7 +1666,7 @@ static void selectFunctionOverload(TypeChecker* tc, FunctionSet* functionSet, in
 	}
 }
 
-static Type* resolveIdentifier(TypeChecker* tc, Identifier* identifier, bool hasArgs, int numArgs, Expression** args)
+static Type* resolveIdentifier(TypeChecker* tc, Identifier* identifier, bool hasArgs, int numArgs, Expression** args, bool isGeneric, Type** genericArgs, int numGenericArgs)
 {
 	if (Symbol* symbol = resolveSymbol(tc, identifier->name))
 	{
@@ -1465,7 +1722,7 @@ static Type* resolveIdentifier(TypeChecker* tc, Identifier* identifier, bool has
 				if (hasArgs)
 				{
 					bool ambiguous = false;
-					selectFunctionOverload(tc, &symbol->functionSet, numArgs, args, false, bestOverload, ambiguous);
+					selectFunctionOverload(tc, &symbol->functionSet, numArgs, args, false, isGeneric, genericArgs, numGenericArgs, bestOverload, ambiguous);
 
 					if (ambiguous)
 					{
@@ -1507,16 +1764,53 @@ static Type* resolveIdentifier(TypeChecker* tc, Identifier* identifier, bool has
 				}
 			}
 
-			identifier->functionOverloadID = bestOverload;
+			Function* function = symbol->functionSet.overloads[bestOverload].declaration;
 
-			if (!symbol->functionSet.overloads[bestOverload].declaration->functionType)
+			identifier->functionOverloadID = bestOverload;
+			identifier->isGeneric = function->isGeneric;
+
+			if (function->isGeneric && !isGeneric)
+			{
+				if (hasArgs)
+				{
+					Type* inferredGenericArgs[64] = {};
+					if (typeInferGenericFunctionArgs(tc, function, args, numArgs, false, inferredGenericArgs))
+					{
+						genericArgs = inferredGenericArgs;
+						numGenericArgs = function->numGenericArgs;
+					}
+					else
+					{
+						SnekAssert(false);
+					}
+				}
+				else
+				{
+					return identifier->inferredType = getErrorType(tc->types);
+				}
+			}
+
+			if (function->isGeneric)
+			{
+				identifier->genericArgs = tc->arena->copy(genericArgs, numGenericArgs);
+				identifier->numGenericArgs = numGenericArgs;
+
+				if (function->genericInstances.capacity == 0)
+					initHashTable(&function->genericInstances, tc->arena, 4);
+				Function* genericInstance = instantiateGenericFunction(tc, function, genericArgs, numGenericArgs);
+				uint64_t genericArgsHash = hashGenericArgs(genericArgs, numGenericArgs);
+				addEntry(&function->genericInstances, genericArgsHash, genericInstance);
+
+				return identifier->inferredType = genericInstance->functionType;
+			}
+			else if (!function->functionType)
 			{
 				error(tc, (Node*)identifier, "Function '%.*s' referenced in type-defining inline expression must be declared above", identifier->name.length, identifier->name.ptr);
 				return identifier->inferredType = &tc->types->errorType;
 			}
 			else
 			{
-				return identifier->inferredType = symbol->functionSet.overloads[bestOverload].declaration->functionType;
+				return identifier->inferredType = function->functionType;
 			}
 		}
 		else if (symbol->type == SYMBOL_TYPE)
@@ -1589,7 +1883,7 @@ int getFieldIndex(TypeChecker* tc, Type* operandType, StringView name, Expressio
 	return -1;
 }
 
-static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool hasArgs, int numArgs, Expression** args)
+static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool hasArgs, int numArgs, Expression** args, bool isGeneric, Type** genericArgs, int numGenericArgs)
 {
 	Type* operandType = resolveExpression(tc, member->operand);
 
@@ -1600,6 +1894,10 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 
 	if (Symbol* symbol = resolveSymbol(tc, member->name))
 	{
+		if (symbol->file == tc->file->handle)
+			member->resolvedSymbol = symbol;
+		member->resolvedSymbolHandle = getSymbolHandle(tc, symbol);
+
 		if (symbol->type == SYMBOL_FUNCTION_SET)
 		{
 			int bestOverload = -1;
@@ -1622,7 +1920,7 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 					}
 
 					bool ambiguous = false;
-					selectFunctionOverload(tc, &symbol->functionSet, numArgs + 1, tc->scratch->getData<Expression*>(mark), true, bestOverload, ambiguous);
+					selectFunctionOverload(tc, &symbol->functionSet, numArgs + 1, tc->scratch->getData<Expression*>(mark), true, isGeneric, genericArgs, numGenericArgs, bestOverload, ambiguous);
 
 					tc->scratch->release(mark);
 
@@ -1664,22 +1962,6 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 						error(tc, (Node*)member, "No overload of function '%.*s.%.*s' for arguments %s", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr, buffer);
 						return member->inferredType = &tc->types->errorType;
 					}
-
-					if (symbol->file == tc->file->handle)
-						member->resolvedSymbol = symbol;
-					member->resolvedSymbolHandle = getSymbolHandle(tc, symbol);
-
-					member->functionOverloadID = bestOverload;
-
-					if (!symbol->functionSet.overloads[bestOverload].declaration->functionType)
-					{
-						error(tc, (Node*)member, "Function '%.*s.%.*s' referenced in type-defining inline expression must be declared above", operandType->mangledName.length, operandType->mangledName.ptr, member->name.length, member->name.ptr);
-						return member->inferredType = &tc->types->errorType;
-					}
-					else
-					{
-						return member->inferredType = symbol->functionSet.overloads[bestOverload].declaration->functionType;
-					}
 				}
 				else
 				{
@@ -1688,20 +1970,57 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 				}
 			}
 
-			if (bestOverload != -1)
-			{
-				if (symbol->file == tc->file->handle)
-					member->resolvedSymbol = symbol;
-				member->resolvedSymbolHandle = getSymbolHandle(tc, symbol);
+			Function* function = symbol->functionSet.overloads[bestOverload].declaration;
 
-				member->functionOverloadID = bestOverload;
-			}
-			else
+			member->functionOverloadID = bestOverload;
+			member->isGeneric = function->isGeneric;
+
+			if (function->isGeneric && !isGeneric)
 			{
-				return member->inferredType = getErrorType(tc->types);
+				if (hasArgs)
+				{
+					int mark = tc->scratch->mark();
+
+					tc->scratch->add(member->operand);
+
+					for (int i = 0; i < numArgs; i++)
+					{
+						tc->scratch->add(args[i]);
+					}
+
+					Type* inferredGenericArgs[64] = {};
+					if (typeInferGenericFunctionArgs(tc, function, tc->scratch->getData<Expression*>(mark), numArgs + 1, true, inferredGenericArgs))
+					{
+						genericArgs = inferredGenericArgs;
+						numGenericArgs = function->numGenericArgs;
+					}
+					else
+					{
+						SnekAssert(false);
+					}
+
+					tc->scratch->release(mark);
+				}
+				else
+				{
+					return member->inferredType = getErrorType(tc->types);
+				}
 			}
 
-			if (!symbol->functionSet.overloads[bestOverload].declaration->functionType)
+			if (function->isGeneric)
+			{
+				member->genericArgs = tc->arena->copy(genericArgs, numGenericArgs);
+				member->numGenericArgs = numGenericArgs;
+
+				if (function->genericInstances.capacity == 0)
+					initHashTable(&function->genericInstances, tc->arena, 4);
+				Function* genericInstance = instantiateGenericFunction(tc, function, genericArgs, numGenericArgs);
+				uint64_t genericArgsHash = hashGenericArgs(genericArgs, numGenericArgs);
+				addEntry(&function->genericInstances, genericArgsHash, genericInstance);
+
+				return member->inferredType = genericInstance->functionType;
+			}
+			else if (!symbol->functionSet.overloads[bestOverload].declaration->functionType)
 			{
 				error(tc, (Node*)member, "Function '%.*s' referenced in type-defining inline expression must be declared above", member->name.length, member->name.ptr);
 				return member->inferredType = &tc->types->errorType;
@@ -1812,6 +2131,39 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 	}
 }
 
+static Type* resolveGenericOperator(TypeChecker* tc, GenericOperator* genericOperator, bool hasArgs, int numArgs, Expression** args)
+{
+	int mark = tc->scratch->mark();
+
+	for (int i = 0; i < genericOperator->numGenericArgs; i++)
+	{
+		Type* genericArg = resolveType(tc, genericOperator->genericArgs[i]);
+		tc->scratch->add(genericArg);
+	}
+
+	Type** genericArgs = tc->scratch->getData<Type*>(mark);
+
+	Type* result = nullptr;
+
+	if (genericOperator->expression->type == NODE_IDENTIFIER)
+	{
+		result = resolveIdentifier(tc, (Identifier*)genericOperator->expression, hasArgs, numArgs, args, true, genericArgs, genericOperator->numGenericArgs);
+	}
+	else if (genericOperator->expression->type == NODE_MEMBER_ACCESS)
+	{
+		result = resolveMemberAccess(tc, (MemberAccess*)genericOperator->expression, hasArgs, numArgs, args, true, genericArgs, genericOperator->numGenericArgs);
+	}
+	else
+	{
+		error(tc, (Node*)genericOperator->expression, "Operand of generic arguments has to be an indentifier or namespaced identifier");
+		result = getErrorType(tc->types);
+	}
+
+	tc->scratch->release(mark);
+
+	return genericOperator->inferredType = result;
+}
+
 static File* getDependencyByModuleName(File* file, StringView name)
 {
 	for (int i = 0; i < file->dependencies.size; i++)
@@ -1839,11 +2191,31 @@ static bool fileHasFunction(File* file, Function* function)
 	return false;
 }
 
-static bool tryResolveFunctionCallOperand(TypeChecker* tc, FunctionCall* functionCall)
+static bool tryResolveFunctionCallOperand(TypeChecker* tc, Expression* operand, bool isGeneric, Type** genericArgs, int numGenericArgs)
 {
-	if (functionCall->expression->type == NODE_IDENTIFIER)
+	if (operand->type == NODE_GENERIC_OPERATOR)
 	{
-		Identifier* identifier = (Identifier*)functionCall->expression;
+		GenericOperator* genericOperator = (GenericOperator*)operand;
+
+		Type* genericArgs[64];
+		int numGenericArgs = genericOperator->numGenericArgs;
+
+		for (int i = 0; i < genericOperator->numGenericArgs; i++)
+		{
+			Type* genericArg = resolveType(tc, genericOperator->genericArgs[i]);
+			genericArgs[i] = genericArg;
+		}
+
+		if (tryResolveFunctionCallOperand(tc, genericOperator->expression, true, genericArgs, numGenericArgs))
+		{
+			genericOperator->inferredType = genericOperator->expression->inferredType;
+
+			return true;
+		}
+	}
+	else if (operand->type == NODE_IDENTIFIER)
+	{
+		Identifier* identifier = (Identifier*)operand;
 
 		if (Symbol* symbol = resolveSymbol(tc, identifier->name))
 		{
@@ -1851,8 +2223,9 @@ static bool tryResolveFunctionCallOperand(TypeChecker* tc, FunctionCall* functio
 			{
 				if (symbol->functionSet.count == 1)
 				{
-					resolveIdentifier(tc, identifier, false, 0, nullptr);
-					return true;
+					Type* type = resolveIdentifier(tc, identifier, false, 0, nullptr, isGeneric, genericArgs, numGenericArgs);
+					if (type != getErrorType(tc->types))
+						return true;
 				}
 				else
 				{
@@ -1861,9 +2234,9 @@ static bool tryResolveFunctionCallOperand(TypeChecker* tc, FunctionCall* functio
 			}
 		}
 	}
-	else if (functionCall->expression->type == NODE_MEMBER_ACCESS)
+	else if (operand->type == NODE_MEMBER_ACCESS)
 	{
-		MemberAccess* member = (MemberAccess*)functionCall->expression;
+		MemberAccess* member = (MemberAccess*)operand;
 
 		if (Symbol* symbol = resolveSymbol(tc, member->name))
 		{
@@ -1897,8 +2270,9 @@ static bool tryResolveFunctionCallOperand(TypeChecker* tc, FunctionCall* functio
 				{
 					if (symbol->functionSet.count == 1)
 					{
-						resolveMemberAccess(tc, member, false, 0, nullptr);
-						return true;
+						Type* type = resolveMemberAccess(tc, member, false, 0, nullptr, isGeneric, genericArgs, numGenericArgs);
+						if (type != getErrorType(tc->types))
+							return true;
 					}
 					else
 					{
@@ -2015,7 +2389,7 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 	else if (expression->type == NODE_IDENTIFIER)
 	{
 		Identifier* identifier = (Identifier*)expression;
-		return resolveIdentifier(tc, identifier, false, 0, nullptr);
+		return resolveIdentifier(tc, identifier, false, 0, nullptr, false, nullptr, 0);
 	}
 	else if (expression->type == NODE_COMPOUND_EXPRESSION)
 	{
@@ -2293,20 +2667,28 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 
 		Function* function = nullptr;
 
-		if (tryResolveFunctionCallOperand(tc, functionCall))
+		if (tryResolveFunctionCallOperand(tc, functionCall->expression, false, nullptr, 0))
 		{
-			if (functionCall->expression->type == NODE_IDENTIFIER)
+			Expression* operand = functionCall->expression;
+
+			if (operand->type == NODE_GENERIC_OPERATOR)
 			{
-				Identifier* identifier = (Identifier*)functionCall->expression;
+				GenericOperator* genericOperator = (GenericOperator*)operand;
+				operand = genericOperator->expression;
+			}
+
+			if (operand->type == NODE_IDENTIFIER)
+			{
+				Identifier* identifier = (Identifier*)operand;
 				if (Symbol* symbol = getIdentifierSymbol(tc->globalScope, identifier))
 				{
 					if (symbol->type == SYMBOL_FUNCTION_SET)
 						function = symbol->functionSet.overloads[identifier->functionOverloadID].declaration;
 				}
 			}
-			else if (functionCall->expression->type == NODE_MEMBER_ACCESS)
+			else if (operand->type == NODE_MEMBER_ACCESS)
 			{
-				MemberAccess* member = (MemberAccess*)functionCall->expression;
+				MemberAccess* member = (MemberAccess*)operand;
 				if (Symbol* symbol = getMemberAccessSymbol(tc->globalScope, member))
 				{
 					if (symbol->type == SYMBOL_FUNCTION_SET)
@@ -2321,10 +2703,42 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 				resolveExpression(tc, functionCall->args[i]);
 			}
 
-			if (functionCall->expression->type == NODE_IDENTIFIER)
+			if (functionCall->expression->type == NODE_GENERIC_OPERATOR)
+			{
+				GenericOperator* genericOperator = (GenericOperator*)functionCall->expression;
+
+				Type* genericArgs[64];
+				for (int i = 0; i < genericOperator->numGenericArgs; i++)
+				{
+					Type* genericArg = resolveType(tc, genericOperator->genericArgs[i]);
+					genericArgs[i] = genericArg;
+				}
+
+				resolveGenericOperator(tc, genericOperator, true, functionCall->numArgs, functionCall->args);
+
+				if (genericOperator->expression->type == NODE_IDENTIFIER)
+				{
+					Identifier* identifier = (Identifier*)genericOperator->expression;
+					if (Symbol* symbol = getIdentifierSymbol(tc->globalScope, identifier))
+					{
+						if (symbol->type == SYMBOL_FUNCTION_SET)
+							function = symbol->functionSet.overloads[identifier->functionOverloadID].declaration;
+					}
+				}
+				else if (genericOperator->expression->type == NODE_MEMBER_ACCESS)
+				{
+					MemberAccess* member = (MemberAccess*)genericOperator->expression;
+					if (Symbol* symbol = getMemberAccessSymbol(tc->globalScope, member))
+					{
+						if (symbol->type == SYMBOL_FUNCTION_SET)
+							function = symbol->functionSet.overloads[member->functionOverloadID].declaration;
+					}
+				}
+			}
+			else if (functionCall->expression->type == NODE_IDENTIFIER)
 			{
 				Identifier* identifier = (Identifier*)functionCall->expression;
-				resolveIdentifier(tc, identifier, true, functionCall->numArgs, functionCall->args);
+				resolveIdentifier(tc, identifier, true, functionCall->numArgs, functionCall->args, false, nullptr, 0);
 				if (Symbol* symbol = getIdentifierSymbol(tc->globalScope, identifier))
 				{
 					if (symbol->type == SYMBOL_FUNCTION_SET)
@@ -2334,7 +2748,7 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 			else if (functionCall->expression->type == NODE_MEMBER_ACCESS)
 			{
 				MemberAccess* member = (MemberAccess*)functionCall->expression;
-				resolveMemberAccess(tc, member, true, functionCall->numArgs, functionCall->args);
+				resolveMemberAccess(tc, member, true, functionCall->numArgs, functionCall->args, false, nullptr, 0);
 				if (Symbol* symbol = getMemberAccessSymbol(tc->globalScope, member))
 				{
 					if (symbol->type == SYMBOL_FUNCTION_SET)
@@ -2368,6 +2782,20 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 				memberFunction = true;
 				memberFunctionOperand = &member->operand;
 				numArgs++;
+			}
+		}
+		else if (functionCall->expression->type == NODE_GENERIC_OPERATOR)
+		{
+			GenericOperator* genericOperator = (GenericOperator*)functionCall->expression;
+			if (genericOperator->expression->type == NODE_MEMBER_ACCESS)
+			{
+				MemberAccess* member = (MemberAccess*)genericOperator->expression;
+				if (!member->functionNameSpace)
+				{
+					memberFunction = true;
+					memberFunctionOperand = &member->operand;
+					numArgs++;
+				}
 			}
 		}
 
@@ -2526,10 +2954,16 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 			return expression->inferredType = &tc->types->errorType;
 		}
 	}
+	else if (expression->type == NODE_GENERIC_OPERATOR)
+	{
+		GenericOperator* genericOperator = (GenericOperator*)expression;
+
+		return genericOperator->inferredType = resolveGenericOperator(tc, genericOperator, false, 0, nullptr);
+	}
 	else if (expression->type == NODE_MEMBER_ACCESS)
 	{
 		MemberAccess* member = (MemberAccess*)expression;
-		return resolveMemberAccess(tc, member, false, 0, nullptr);
+		return resolveMemberAccess(tc, member, false, 0, nullptr, false, nullptr, 0);
 	}
 	else if (expression->type == NODE_IMPLICIT_ENUM_MEMBER)
 	{
@@ -3062,6 +3496,79 @@ static void resolveStructType(TypeChecker* tc, Type* structType, Struct* struct_
 	tc->scratch->release(mark);
 }
 
+static Type* resolveFunctionType(TypeChecker* tc, Function* function, File* file)
+{
+	int mark = tc->scratch->mark();
+
+	bool variadic = false;
+	for (int j = 0; j < function->numParams; j++)
+	{
+		if (function->params[j])
+		{
+			Type* paramType = resolveParameter(tc, function->params[j]);
+			tc->scratch->add(paramType);
+
+			if (function->params[j]->variadic)
+			{
+				if (j == function->numParams - 1)
+					variadic = true;
+				else
+				{
+					error(tc, (Node*)function->params[j], "Only the last parameter can be declared as variadic");
+				}
+			}
+		}
+		else
+		{
+			tc->scratch->add(getErrorType(tc->types));
+		}
+	}
+
+	Type* returnType = nullptr;
+	if (function->value)
+	{
+		Function* lastFunction = tc->currentFunction;
+		tc->currentFunction = function;
+
+		if (function->returnType)
+		{
+			resolveType(tc, function->returnType);
+			returnType = function->returnType->inferredType;
+		}
+
+		resolveExpression(tc, function->value, returnType);
+		Type* valueType = function->value->inferredType;
+
+		if (returnType)
+		{
+			if (!isAssignable(tc, valueType, isLValue(tc->globalScope, function->value), returnType, &function->value))
+			{
+				error(tc, (Node*)function->value, "Can't return value of type '%.*s' from function with return type '%.*s'", valueType->name.length, valueType->name.ptr, returnType->name.length, returnType->name.ptr);
+			}
+		}
+		else
+		{
+			returnType = valueType;
+		}
+
+		tc->currentFunction = lastFunction;
+	}
+	else
+	{
+		if (function->returnType)
+		{
+			resolveType(tc, function->returnType);
+			returnType = function->returnType->inferredType;
+		}
+	}
+
+	Type* functionType = getFunctionType(tc->types, returnType, function->numParams, tc->scratch->getData<Type*>(mark), variadic, tc->file);
+
+	tc->scratch->release(mark);
+
+	return functionType;
+}
+
 void symbolResolution(TypeChecker* tc, File* file)
 {
 	tc->file = file;
@@ -3162,86 +3669,29 @@ void symbolResolution(TypeChecker* tc, File* file)
 	for (int i = 0; i < ast->numFunctions; i++)
 	{
 		Function* function = ast->functions[i];
+		if (function->isGeneric)
+			continue;
 
 		function->scope = pushScope(tc);
 
-		int mark = tc->scratch->mark();
-
-		bool variadic = false;
-		for (int j = 0; j < function->numParams; j++)
-		{
-			if (function->params[j])
-			{
-				Type* paramType = resolveParameter(tc, function->params[j]);
-				tc->scratch->add(paramType);
-
-				insertSymbol(&function->scope->symbols, function->params[j]->name, SYMBOL_VARIABLE, (Node*)function->params[j], file->handle);
-
-				if (function->params[j]->variadic)
-				{
-					if (j == function->numParams - 1)
-						variadic = true;
-					else
-					{
-						error(tc, (Node*)function->params[j], "Only the last parameter can be declared as variadic");
-					}
-				}
-			}
-			else
-			{
-				tc->scratch->add(getErrorType(tc->types));
-			}
-		}
-
-		Type* returnType = nullptr;
-		if (function->value)
-		{
-			Function* lastFunction = tc->currentFunction;
-			tc->currentFunction = function;
-
-			if (function->returnType)
-			{
-				resolveType(tc, function->returnType);
-				returnType = function->returnType->inferredType;
-			}
-
-			resolveExpression(tc, function->value, returnType);
-			Type* valueType = function->value->inferredType;
-
-			if (returnType)
-			{
-				if (!isAssignable(tc, valueType, isLValue(tc->globalScope, function->value), returnType, &function->value))
-				{
-					error(tc, (Node*)function->value, "Can't return value of type '%.*s' from function with return type '%.*s'", valueType->name.length, valueType->name.ptr, returnType->name.length, returnType->name.ptr);
-				}
-			}
-			else
-			{
-				returnType = valueType;
-			}
-
-			tc->currentFunction = lastFunction;
-		}
-		else
-		{
-			if (function->returnType)
-			{
-				resolveType(tc, function->returnType);
-				returnType = function->returnType->inferredType;
-			}
-		}
-
-		function->functionType = getFunctionType(tc->types, returnType, function->numParams, tc->scratch->getData<Type*>(mark), variadic, tc->file);
-
-		tc->scratch->release(mark);
+		function->functionType = resolveFunctionType(tc, function, file);
 
 		if (function->storage & (STORAGE_NOMANGLE | STORAGE_DLLEXPORT | STORAGE_DLLIMPORT | STORAGE_EXTERN))
 			function->mangledName = copy(function->name);
 		else
-			function->mangledName = mangleFunctionName(tc->types, function->name, function->functionType, file, &file->arena);
+			function->mangledName = mangleFunctionName(tc->types, function->name, function->functionType, false, nullptr, 0, file, &file->arena);
+
+		for (int j = 0; j < function->numParams; j++)
+		{
+			if (function->params[j])
+			{
+				insertSymbol(&function->scope->symbols, function->params[j]->name, SYMBOL_VARIABLE, (Node*)function->params[j], file->handle);
+			}
+		}
 
 		if (compareString(function->name, "main"))
 		{
+			Type* returnType = function->functionType->function.returnType;
 			if (returnType && returnType->typeKind != TYPE_INT32)
 			{
 				error(tc, (Node*)function->returnType, "Main function must either return 'int' or nothing");
@@ -3301,6 +3751,8 @@ void typeCheckFunctions(TypeChecker* tc, File* file)
 	for (int i = 0; i < ast->numFunctions; i++)
 	{
 		Function* function = ast->functions[i];
+		if (function->isGeneric)
+			continue;
 
 		if (Symbol* existingSymbol = resolveSymbol(tc, function->name, SYMBOL_FUNCTION_SET))
 		{

@@ -1301,6 +1301,14 @@ static void virtualCall(Codegen* codegen, Struct* struct_, Symbol* overloads, in
 	}
 }
 
+static Function* getGenericFunctionInstance(Function* function, Type** genericArgs, int numGenericArgs)
+{
+	uint64_t hash = hashGenericArgs(genericArgs, numGenericArgs);
+	if (Function** genericInstance = getEntry(&function->genericInstances, hash))
+		return *genericInstance;
+	return nullptr;
+}
+
 static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer* buffer)
 {
 	if (expression->type == NODE_INT_LITERAL)
@@ -1516,21 +1524,42 @@ static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer
 			SnekAssert(identifier->functionOverloadID != -1);
 			Function* function = symbol->functionSet.overloads[identifier->functionOverloadID].declaration;
 
-			if (symbol->file != codegen->currentFile->handle)
+			if (function->isGeneric)
 			{
-				if (!codegen->declaredFunctions.contains(function))
+				SnekAssert(identifier->isGeneric);
+				Function* genericInstance = getGenericFunctionInstance(function, identifier->genericArgs, identifier->numGenericArgs);
+
+				if (!codegen->declaredFunctions.contains(genericInstance))
 				{
-					declareFunction(codegen, function, &codegen->prototypesBuffer);
-					codegen->declaredFunctions.add(function);
+					declareFunction(codegen, genericInstance, &codegen->prototypesBuffer);
+					codegen->declaredFunctions.add(genericInstance);
 				}
+
+				Value value = {};
+				value.type = expression->inferredType;
+				value.isIdentifier = true;
+				value.identifier = genericInstance->mangledName;
+
+				return value;
 			}
+			else
+			{
+				if (symbol->file != codegen->currentFile->handle)
+				{
+					if (!codegen->declaredFunctions.contains(function))
+					{
+						declareFunction(codegen, function, &codegen->prototypesBuffer);
+						codegen->declaredFunctions.add(function);
+					}
+				}
 
-			Value value = {};
-			value.type = expression->inferredType;
-			value.isIdentifier = true;
-			value.identifier = function->mangledName;
+				Value value = {};
+				value.type = expression->inferredType;
+				value.isIdentifier = true;
+				value.identifier = function->mangledName;
 
-			return value;
+				return value;
+			}
 		}
 		else if (symbol->type == SYMBOL_MACRO)
 		{
@@ -1543,6 +1572,282 @@ static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer
 		value.identifier = identifier->name;
 
 		return value;
+	}
+	else if (expression->type == NODE_MEMBER_ACCESS)
+	{
+		MemberAccess* member = (MemberAccess*)expression;
+
+		Value operand = emitExpression(codegen, member->operand, buffer);
+		Type* operandType = member->operand->inferredType;
+
+		if (Symbol* symbol = getMemberAccessSymbol(codegen->globalScope, member))
+		{
+			SnekAssert(member->functionOverloadID != -1);
+			Function* function = symbol->functionSet.overloads[member->functionOverloadID].declaration;
+
+			if (function->isGeneric)
+			{
+				SnekAssert(member->isGeneric);
+				Function* genericInstance = getGenericFunctionInstance(function, member->genericArgs, member->numGenericArgs);
+
+				if (!member->functionNameSpace)
+				{
+					SnekAssert(genericInstance->numParams > 0 && genericInstance->params[0]->paramType->inferredType->typeKind == TYPE_POINTER);
+					if (operand.lvalue && compareTypes(operand.type, genericInstance->params[0]->paramType->inferredType->pointer.elementType))
+					{
+						operand = getExpressionValue(codegen, buffer, genericInstance->params[0]->paramType->inferredType, "&#v", operand);
+					}
+
+					member->memberFunctionInstance = operand;
+				}
+
+				if (!codegen->declaredFunctions.contains(genericInstance))
+				{
+					declareFunction(codegen, genericInstance, &codegen->prototypesBuffer);
+					codegen->declaredFunctions.add(genericInstance);
+				}
+
+				Value value = {};
+				value.type = expression->inferredType;
+				value.isIdentifier = true;
+				value.identifier = genericInstance->mangledName;
+
+				return value;
+			}
+			else
+			{
+				if (!member->functionNameSpace)
+				{
+					SnekAssert(function->numParams > 0 && function->params[0]->paramType->inferredType->typeKind == TYPE_POINTER);
+					if (operand.lvalue && compareTypes(operand.type, function->params[0]->paramType->inferredType->pointer.elementType))
+					{
+						operand = getExpressionValue(codegen, buffer, function->params[0]->paramType->inferredType, "&#v", operand);
+					}
+
+					member->memberFunctionInstance = operand;
+				}
+
+				if (symbol->file != codegen->currentFile->handle)
+				{
+					if (!codegen->declaredFunctions.contains(function))
+					{
+						declareFunction(codegen, function, &codegen->prototypesBuffer);
+						codegen->declaredFunctions.add(function);
+					}
+				}
+
+				Value value = {};
+				value.type = expression->inferredType;
+				value.isIdentifier = true;
+				value.identifier = function->mangledName;
+
+				return value;
+			}
+		}
+
+		bool pointer = operandType->typeKind == TYPE_POINTER;
+		if (pointer)
+			operandType = operandType->pointer.elementType;
+
+		if (operandType->typeKind == TYPE_STRUCT)
+		{
+			int offset = operandType->struct_.fieldOffsets[member->index];
+			if (offset == -1)
+			{
+				Type* ptrType = getPointerType(codegen->types, member->inferredType, codegen->currentFile);
+				StringView fieldName = operandType->struct_.fieldNames[member->index];
+
+				return getExpressionValueLValue(codegen, buffer, member->inferredType, pointer ? "#v->#S" : "#v.#S", operand, fieldName);
+
+				Value ptr = declareLocalValue(codegen, ptrType, buffer);
+				emitChar(buffer, '&');
+				emitValue(buffer, operand);
+				emitChar(buffer, '.');
+				emitString(buffer, fieldName);
+				emitString(buffer, ";\n");
+
+				Value result = {};
+				result.type = member->inferredType;
+				result.lvalue = true;
+				snprintf(result.name, sizeof(result.name), "(*%s)", ptr.name);
+
+				return result;
+			}
+			else
+			{
+				Type* ptrType = getPointerType(codegen->types, member->inferredType, codegen->currentFile);
+				Value ptr = declareLocalValue(codegen, ptrType, buffer);
+
+				emitChar(buffer, '(');
+				emitType(codegen, ptrType, buffer);
+				emitString(buffer, ")((i8*)&");
+				emitValue(buffer, operand);
+				emitChar(buffer, '+');
+				emitInteger(buffer, offset);
+				emitString(buffer, ");\n");
+
+				Value result = {};
+				result.type = member->inferredType;
+				result.lvalue = true;
+				snprintf(result.name, sizeof(result.name), "(*%s)", ptr.name);
+
+				return result;
+			}
+		}
+		else if (operandType->typeKind == TYPE_UNION)
+		{
+			Type* ptrType = getPointerType(codegen->types, member->inferredType, codegen->currentFile);
+			StringView fieldName = operandType->union_.fieldNames[member->index];
+
+			Value value = getExpressionValueLValue(codegen, buffer, member->inferredType, "#v.#S", operand, fieldName);
+			return value;
+
+			Value ptr = declareLocalValue(codegen, ptrType, buffer);
+			emitChar(buffer, '&');
+			emitValue(buffer, operand);
+			emitChar(buffer, '.');
+			emitString(buffer, fieldName);
+			emitString(buffer, ";\n");
+
+			Value result = {};
+			result.type = member->inferredType;
+			result.lvalue = true;
+			snprintf(result.name, sizeof(result.name), "(*%s)", ptr.name);
+
+			return result;
+		}
+		else if (operandType->typeKind == TYPE_STRING)
+		{
+			if (member->index == 0)
+			{
+				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.data", operand);
+				return value;
+
+				Value data = declareLocalValue(codegen, member->inferredType, buffer);
+				emitValue(buffer, operand);
+				emitString(buffer, ".data;\n");
+
+				return data;
+			}
+			else if (member->index == 1)
+			{
+				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.size", operand);
+				return value;
+
+				Value length = declareLocalValue(codegen, member->inferredType, buffer);
+				emitValue(buffer, operand);
+				emitString(buffer, ".size;\n");
+
+				return length;
+			}
+			else
+			{
+				SnekAssert(false);
+				return {};
+			}
+		}
+		else if (operandType->typeKind == TYPE_ARRAY)
+		{
+			if (member->index == 0)
+			{
+				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.data", operand);
+				return value;
+
+				Value data = declareLocalValue(codegen, member->inferredType, buffer);
+				emitValue(buffer, operand);
+				emitString(buffer, ".data;\n");
+
+				return data;
+			}
+			else if (member->index == 1)
+			{
+				if (operandType->array.size)
+				{
+					Value value = {};
+					value.type = member->inferredType;
+					snprintf(value.name, sizeof(value.name), "%llu", operandType->array.size);
+
+					return value;
+				}
+				else
+				{
+					Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.size", operand);
+					return value;
+
+					Value length = declareLocalValue(codegen, member->inferredType, buffer);
+					emitValue(buffer, operand);
+					emitString(buffer, ".size;\n");
+
+					return length;
+				}
+			}
+			else
+			{
+				SnekAssert(false);
+				return {};
+			}
+		}
+		else if (operandType->typeKind == TYPE_ANY)
+		{
+			if (member->index == 0)
+			{
+				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.ptr", operand);
+				return value;
+
+				Value type = declareLocalValue(codegen, member->inferredType, buffer);
+				emitValue(buffer, operand);
+				emitString(buffer, ".ptr;\n");
+
+				return type;
+			}
+			else if (member->index == 1)
+			{
+				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.type", operand);
+				return value;
+
+				Value type = declareLocalValue(codegen, member->inferredType, buffer);
+				emitValue(buffer, operand);
+				emitString(buffer, ".type;\n");
+
+				return type;
+			}
+			else
+			{
+				SnekAssert(false);
+				return {};
+			}
+		}
+		else if (operandType->typeKind == TYPE_TYPE)
+		{
+			SnekAssert(member->operand->type == NODE_IDENTIFIER);
+
+			Identifier* typeName = (Identifier*)member->operand;
+			Symbol* symbol = getIdentifierSymbol(codegen->globalScope, typeName);
+			SnekAssert(symbol);
+
+			if (symbol->declaration->type == NODE_ENUM)
+			{
+				Enum* enum_ = &symbol->declaration->enum_;
+
+				EnumValue* enumValue = enum_->values[member->index];
+
+				Value value = {};
+				value.type = member->inferredType;
+				snprintf(value.name, sizeof(value.name), "%lld", enumValue->intValue);
+
+				return value;
+			}
+			else
+			{
+				SnekAssert(false);
+				return {};
+			}
+		}
+		else
+		{
+			SnekAssert(false);
+			return {};
+		}
 	}
 	else if (expression->type == NODE_COMPOUND_EXPRESSION)
 	{
@@ -1848,6 +2153,19 @@ static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer
 			{
 				memberFunction = true;
 				memberFunctionInstance = memberAccess->memberFunctionInstance;
+			}
+		}
+		else if (functionCall->expression->type == NODE_GENERIC_OPERATOR)
+		{
+			GenericOperator* genericOperator = (GenericOperator*)functionCall->expression;
+			if (genericOperator->expression->type == NODE_MEMBER_ACCESS)
+			{
+				MemberAccess* memberAccess = (MemberAccess*)genericOperator->expression;
+				if (!memberAccess->functionNameSpace)
+				{
+					memberFunction = true;
+					memberFunctionInstance = memberAccess->memberFunctionInstance;
+				}
 			}
 		}
 
@@ -2225,250 +2543,11 @@ static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer
 			return {};
 		}
 	}
-	else if (expression->type == NODE_MEMBER_ACCESS)
+	else if (expression->type == NODE_GENERIC_OPERATOR)
 	{
-		MemberAccess* member = (MemberAccess*)expression;
+		GenericOperator* genericOperator = (GenericOperator*)expression;
 
-		Value operand = emitExpression(codegen, member->operand, buffer);
-		Type* operandType = member->operand->inferredType;
-
-		if (Symbol* symbol = getMemberAccessSymbol(codegen->globalScope, member))
-		{
-			SnekAssert(member->functionOverloadID != -1);
-			Function* function = symbol->functionSet.overloads[member->functionOverloadID].declaration;
-
-			if (!member->functionNameSpace)
-			{
-				SnekAssert(function->numParams > 0 && function->params[0]->paramType->inferredType->typeKind == TYPE_POINTER);
-				if (operand.lvalue && compareTypes(operand.type, function->params[0]->paramType->inferredType->pointer.elementType))
-				{
-					operand = getExpressionValue(codegen, buffer, function->params[0]->paramType->inferredType, "&#v", operand);
-				}
-
-				member->memberFunctionInstance = operand;
-			}
-
-			if (symbol->file != codegen->currentFile->handle)
-			{
-				if (!codegen->declaredFunctions.contains(function))
-				{
-					declareFunction(codegen, function, &codegen->prototypesBuffer);
-					codegen->declaredFunctions.add(function);
-				}
-			}
-
-			Value value = {};
-			value.type = expression->inferredType;
-			value.isIdentifier = true;
-			value.identifier = function->mangledName;
-
-			return value;
-		}
-
-		bool pointer = operandType->typeKind == TYPE_POINTER;
-		if (pointer)
-			operandType = operandType->pointer.elementType;
-
-		if (operandType->typeKind == TYPE_STRUCT)
-		{
-			int offset = operandType->struct_.fieldOffsets[member->index];
-			if (offset == -1)
-			{
-				Type* ptrType = getPointerType(codegen->types, member->inferredType, codegen->currentFile);
-				StringView fieldName = operandType->struct_.fieldNames[member->index];
-
-				Value value = getExpressionValueLValue(codegen, buffer, member->inferredType, "#v.#S", operand, fieldName);
-				return value;
-
-				Value ptr = declareLocalValue(codegen, ptrType, buffer);
-				emitChar(buffer, '&');
-				emitValue(buffer, operand);
-				emitChar(buffer, '.');
-				emitString(buffer, fieldName);
-				emitString(buffer, ";\n");
-
-				Value result = {};
-				result.type = member->inferredType;
-				result.lvalue = true;
-				snprintf(result.name, sizeof(result.name), "(*%s)", ptr.name);
-
-				return result;
-			}
-			else
-			{
-				Type* ptrType = getPointerType(codegen->types, member->inferredType, codegen->currentFile);
-				Value ptr = declareLocalValue(codegen, ptrType, buffer);
-
-				emitChar(buffer, '(');
-				emitType(codegen, ptrType, buffer);
-				emitString(buffer, ")((i8*)&");
-				emitValue(buffer, operand);
-				emitChar(buffer, '+');
-				emitInteger(buffer, offset);
-				emitString(buffer, ");\n");
-
-				Value result = {};
-				result.type = member->inferredType;
-				result.lvalue = true;
-				snprintf(result.name, sizeof(result.name), "(*%s)", ptr.name);
-
-				return result;
-			}
-		}
-		else if (operandType->typeKind == TYPE_UNION)
-		{
-			Type* ptrType = getPointerType(codegen->types, member->inferredType, codegen->currentFile);
-			StringView fieldName = operandType->union_.fieldNames[member->index];
-
-			Value value = getExpressionValueLValue(codegen, buffer, member->inferredType, "#v.#S", operand, fieldName);
-			return value;
-
-			Value ptr = declareLocalValue(codegen, ptrType, buffer);
-			emitChar(buffer, '&');
-			emitValue(buffer, operand);
-			emitChar(buffer, '.');
-			emitString(buffer, fieldName);
-			emitString(buffer, ";\n");
-
-			Value result = {};
-			result.type = member->inferredType;
-			result.lvalue = true;
-			snprintf(result.name, sizeof(result.name), "(*%s)", ptr.name);
-
-			return result;
-		}
-		else if (operandType->typeKind == TYPE_STRING)
-		{
-			if (member->index == 0)
-			{
-				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.data", operand);
-				return value;
-
-				Value data = declareLocalValue(codegen, member->inferredType, buffer);
-				emitValue(buffer, operand);
-				emitString(buffer, ".data;\n");
-
-				return data;
-			}
-			else if (member->index == 1)
-			{
-				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.size", operand);
-				return value;
-
-				Value length = declareLocalValue(codegen, member->inferredType, buffer);
-				emitValue(buffer, operand);
-				emitString(buffer, ".size;\n");
-
-				return length;
-			}
-			else
-			{
-				SnekAssert(false);
-				return {};
-			}
-		}
-		else if (operandType->typeKind == TYPE_ARRAY)
-		{
-			if (member->index == 0)
-			{
-				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.data", operand);
-				return value;
-
-				Value data = declareLocalValue(codegen, member->inferredType, buffer);
-				emitValue(buffer, operand);
-				emitString(buffer, ".data;\n");
-
-				return data;
-			}
-			else if (member->index == 1)
-			{
-				if (operandType->array.size)
-				{
-					Value value = {};
-					value.type = member->inferredType;
-					snprintf(value.name, sizeof(value.name), "%llu", operandType->array.size);
-
-					return value;
-				}
-				else
-				{
-					Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.size", operand);
-					return value;
-
-					Value length = declareLocalValue(codegen, member->inferredType, buffer);
-					emitValue(buffer, operand);
-					emitString(buffer, ".size;\n");
-
-					return length;
-				}
-			}
-			else
-			{
-				SnekAssert(false);
-				return {};
-			}
-		}
-		else if (operandType->typeKind == TYPE_ANY)
-		{
-			if (member->index == 0)
-			{
-				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.ptr", operand);
-				return value;
-
-				Value type = declareLocalValue(codegen, member->inferredType, buffer);
-				emitValue(buffer, operand);
-				emitString(buffer, ".ptr;\n");
-
-				return type;
-			}
-			else if (member->index == 1)
-			{
-				Value value = getExpressionValue(codegen, buffer, member->inferredType, "#v.type", operand);
-				return value;
-
-				Value type = declareLocalValue(codegen, member->inferredType, buffer);
-				emitValue(buffer, operand);
-				emitString(buffer, ".type;\n");
-
-				return type;
-			}
-			else
-			{
-				SnekAssert(false);
-				return {};
-			}
-		}
-		else if (operandType->typeKind == TYPE_TYPE)
-		{
-			SnekAssert(member->operand->type == NODE_IDENTIFIER);
-
-			Identifier* typeName = (Identifier*)member->operand;
-			Symbol* symbol = getIdentifierSymbol(codegen->globalScope, typeName);
-			SnekAssert(symbol);
-
-			if (symbol->declaration->type == NODE_ENUM)
-			{
-				Enum* enum_ = &symbol->declaration->enum_;
-
-				EnumValue* enumValue = enum_->values[member->index];
-
-				Value value = {};
-				value.type = member->inferredType;
-				snprintf(value.name, sizeof(value.name), "%lld", enumValue->intValue);
-
-				return value;
-			}
-			else
-			{
-				SnekAssert(false);
-				return {};
-			}
-		}
-		else
-		{
-			SnekAssert(false);
-			return {};
-		}
+		return emitExpression(codegen, genericOperator->expression, buffer);
 	}
 	else if (expression->type == NODE_IMPLICIT_ENUM_MEMBER)
 	{
@@ -3642,9 +3721,23 @@ bool emitFile(Codegen* codegen, File* f, const char* localPath, const char* out,
 		}
 		else if (declaration->type == NODE_FUNCTION)
 		{
-			emitFunctionDeclaration(codegen, &declaration->function, &codegen->prototypesBuffer);
-			if (declaration->function.hasBody)
-				emitFunction(codegen, &declaration->function, &codegen->functionsBuffer);
+			if (!declaration->function.isGeneric)
+			{
+				emitFunctionDeclaration(codegen, &declaration->function, &codegen->prototypesBuffer);
+				if (declaration->function.hasBody)
+					emitFunction(codegen, &declaration->function, &codegen->functionsBuffer);
+			}
+			else
+			{
+				for (int j = 0; j < declaration->function.genericInstances.capacity; j++)
+				{
+					if (declaration->function.genericInstances.entries[j].key)
+					{
+						Function* genericInstance = declaration->function.genericInstances.entries[j].value;
+						emitFunction(codegen, genericInstance, &codegen->functionsBuffer);
+					}
+				}
+			}
 		}
 		else if (declaration->type == NODE_GLOBAL_VARIABLE)
 		{
