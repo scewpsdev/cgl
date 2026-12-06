@@ -495,7 +495,8 @@ bool isLValue(Scope* globalScope, Expression* expression)
 		MemberAccess* member = (MemberAccess*)expression;
 
 		Type* operandType = member->operand->inferredType;
-		return operandType->typeKind == TYPE_STRUCT || operandType->typeKind == TYPE_UNION;
+		return operandType->typeKind == TYPE_STRUCT || operandType->typeKind == TYPE_UNION ||
+			operandType->typeKind == TYPE_POINTER && (operandType->pointer.elementType->typeKind == TYPE_STRUCT || operandType->pointer.elementType->typeKind == TYPE_UNION);
 	}
 	else if (expression->type == NODE_ARRAY_SUBSCRIPT)
 	{
@@ -1085,6 +1086,34 @@ static void resetEnumValue(EnumValue* enumValue)
 		resetExpression(&enumValue->value);
 }
 
+void resetFunction(Function* function)
+{
+	function->scope = nullptr;
+
+	if (function->returnType)
+	{
+		resetType(function->returnType);
+	}
+
+	for (int i = 0; i < function->numParams; i++)
+	{
+		if (function->params[i])
+			resetParameter(function->params[i]);
+	}
+	if (function->value)
+	{
+		resetExpression(&function->value);
+	}
+	else
+	{
+		for (int i = 0; i < function->numStatements; i++)
+		{
+			if (function->statements[i])
+				resetStatement(function->statements[i]);
+		}
+	}
+}
+
 static void resetDeclaration(Node* declaration)
 {
 	if (declaration->type == NODE_STRUCT)
@@ -1120,31 +1149,7 @@ static void resetDeclaration(Node* declaration)
 	else if (declaration->type == NODE_FUNCTION)
 	{
 		Function* function = (Function*)declaration;
-
-		function->scope = nullptr;
-
-		if (function->returnType)
-		{
-			resetType(function->returnType);
-		}
-
-		for (int i = 0; i < function->numParams; i++)
-		{
-			if (function->params[i])
-				resetParameter(function->params[i]);
-		}
-		if (function->value)
-		{
-			resetExpression(&function->value);
-		}
-		else
-		{
-			for (int i = 0; i < function->numStatements; i++)
-			{
-				if (function->statements[i])
-					resetStatement(function->statements[i]);
-			}
-		}
+		resetFunction(function);
 	}
 	else if (declaration->type == NODE_GLOBAL_VARIABLE)
 	{

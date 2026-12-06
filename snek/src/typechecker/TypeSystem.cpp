@@ -45,7 +45,7 @@ bool isFloatingPointType(Type* type)
 
 bool isTruthyType(Type* type)
 {
-	return type->typeKind == TYPE_BOOL || isIntegerType(type) || isFloatingPointType(type) || type->typeKind == TYPE_POINTER || type->typeKind == TYPE_OPTIONAL;
+	return type->typeKind == TYPE_BOOL || isIntegerType(type) || isFloatingPointType(type) || type->typeKind == TYPE_POINTER || type->typeKind == TYPE_OPTIONAL || type->typeKind == TYPE_STRING;
 }
 
 bool isNumericType(Type* type)

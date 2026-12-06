@@ -19,6 +19,7 @@ struct CodeBuffer
 
 void initCodeBuffer(CodeBuffer* buffer, Arena* arena, int initialCapacity);
 void resetCodeBuffer(CodeBuffer* buffer);
+void reserve(CodeBuffer* buffer, int size);
 
 void emitString(CodeBuffer* buffer, const char* str);
 void emitString(CodeBuffer* buffer, StringView str);

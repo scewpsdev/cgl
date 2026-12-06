@@ -154,9 +154,9 @@ static int emitType(char* dst, Type* type)
 			if (dst)
 			{
 				strcpy(dst, "struct ");
-				strncat(dst, type->struct_.name.ptr, type->struct_.name.length);
+				strncat(dst, type->mangledName.ptr, type->mangledName.length);
 			}
-			return 7 + type->struct_.name.length;
+			return 7 + type->mangledName.length;
 		}
 		else
 		{
@@ -441,6 +441,7 @@ static Value getExpressionValue(Codegen* codegen, CodeBuffer* buffer, Type* type
 		Value value = declareLocalValue(codegen, type, buffer);
 
 		va_start(args, format);
+		reserve(buffer, len);
 		buffer->count += stringWriteExpression(&buffer->data[buffer->count], format, args);
 		va_end(args);
 
@@ -1440,17 +1441,16 @@ static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer
 		}
 		else
 		{
-			Value value = {};
-			value.type = expression->inferredType;
-			strcat(value.name, "{0}");
-			return value;
+			return getExpressionValue(codegen, buffer, expression->inferredType, "(#t){0}", expression->inferredType);
 		}
 	}
 	else if (expression->type == NODE_SIZEOF)
 	{
 		Sizeof* sizeof_ = (Sizeof*)expression;
 
-		Value value = getExpressionValue(codegen, buffer, sizeof_->inferredType, "sizeof(#t)", sizeof_->expressionType);
+		declareType(codegen, sizeof_->expressionType);
+
+		Value value = getExpressionValue(codegen, buffer, sizeof_->inferredType, "(u64)sizeof(#t)", sizeof_->expressionType);
 		return value;
 
 		/*
@@ -1618,10 +1618,19 @@ static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer
 			{
 				if (!member->functionNameSpace)
 				{
-					SnekAssert(function->numParams > 0 && function->params[0]->paramType->inferredType->typeKind == TYPE_POINTER);
-					if (operand.lvalue && compareTypes(operand.type, function->params[0]->paramType->inferredType->pointer.elementType))
+					SnekAssert(function->numParams > 0);
+					Type* firstParamType = function->params[0]->paramType->inferredType;
+					if (operand.lvalue && firstParamType->typeKind == TYPE_POINTER && compareTypes(operand.type, firstParamType->pointer.elementType))
 					{
-						operand = getExpressionValue(codegen, buffer, function->params[0]->paramType->inferredType, "&#v", operand);
+						operand = getExpressionValue(codegen, buffer, firstParamType, "&#v", operand);
+					}
+					else if (compareTypes(operand.type, firstParamType))
+					{
+						operand = getExpressionValue(codegen, buffer, firstParamType, "#v", operand);
+					}
+					else
+					{
+						SnekAssert(false);
 					}
 
 					member->memberFunctionInstance = operand;
@@ -2596,7 +2605,15 @@ static Value emitExpression(Codegen* codegen, Expression* expression, CodeBuffer
 		Type* expressionType = cast->expression->inferredType;
 		Type* targetType = cast->inferredType;
 
-		if (targetType->typeKind == TYPE_STRING)
+		if (targetType->typeKind == TYPE_BOOL)
+		{
+			if (expressionType->typeKind == TYPE_STRING)
+			{
+				Value value = getExpressionValue(codegen, buffer, &codegen->types->primitiveTypes[TYPE_BOOL], "(#v).data", expression);
+				return value;
+			}
+		}
+		else if (targetType->typeKind == TYPE_STRING)
 		{
 			if (cast->expression2)
 			{

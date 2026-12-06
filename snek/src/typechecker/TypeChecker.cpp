@@ -1368,6 +1368,7 @@ static void resolveStatement(TypeChecker* tc, Statement* statement);
 static Function* instantiateGenericFunction(TypeChecker* tc, Function* function, Type** genericArgs, int numGenericArgs)
 {
 	Function* copy = copyFunction(function, tc->arena);
+	resetFunction(copy);
 	copy->isGeneric = false;
 	copy->genericInstances = {};
 	copy->functionType = nullptr;
@@ -1630,7 +1631,8 @@ static void selectFunctionOverload(TypeChecker* tc, FunctionSet* functionSet, in
 
 			if (j == 0 && isMemberCall)
 			{
-				if (isLValue(tc->globalScope, args[j]) && paramType->typeKind == TYPE_POINTER && compareTypes(argType, paramType->pointer.elementType))
+				if (isLValue(tc->globalScope, args[j]) && paramType->typeKind == TYPE_POINTER && compareTypes(argType, paramType->pointer.elementType) ||
+					compareTypes(argType, paramType))
 					score = 0;
 				else
 					score = 999;
@@ -1892,6 +1894,86 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 		return member->inferredType = &tc->types->errorType;
 	}
 
+	int fieldID = -1;
+	{
+		Type* structType = operandType;
+		if (structType->typeKind == TYPE_POINTER)
+			structType = structType->pointer.elementType;
+
+		fieldID = getFieldIndex(tc, structType, member->name, member->operand);
+		member->index = fieldID;
+	}
+
+	if (fieldID != -1)
+	{
+		if (operandType->typeKind == TYPE_POINTER)
+			operandType = operandType->pointer.elementType;
+
+		if (operandType->typeKind == TYPE_STRUCT)
+		{
+			return member->inferredType = operandType->struct_.fieldTypes[fieldID];
+		}
+		else if (operandType->typeKind == TYPE_UNION)
+		{
+			return member->inferredType = operandType->union_.fieldTypes[fieldID];
+		}
+		else if (operandType->typeKind == TYPE_STRING)
+		{
+			if (fieldID == 0)
+				return member->inferredType = getPointerType(tc->types, &tc->types->primitiveTypes[TYPE_INT8], tc->file);
+			else if (fieldID == 1)
+				return member->inferredType = &tc->types->primitiveTypes[TYPE_UINT64];
+			else
+			{
+				SnekAssert(false);
+			}
+		}
+		else if (operandType->typeKind == TYPE_ARRAY)
+		{
+			if (fieldID == 0)
+				return member->inferredType = getPointerType(tc->types, operandType->array.elementType, tc->file);
+			else if (fieldID == 1)
+				return member->inferredType = &tc->types->primitiveTypes[TYPE_UINT64];
+			else
+			{
+				SnekAssert(false);
+			}
+		}
+		else if (operandType->typeKind == TYPE_ANY)
+		{
+			if (fieldID == 0)
+				return member->inferredType = getPointerType(tc->types, &tc->types->primitiveTypes[TYPE_VOID], tc->file);
+			else if (fieldID == 1)
+				return member->inferredType = &tc->types->primitiveTypes[TYPE_INT32];
+			else
+			{
+				SnekAssert(false);
+			}
+		}
+		else if (operandType->typeKind == TYPE_TYPE)
+		{
+			SnekAssert(member->operand->type == NODE_IDENTIFIER);
+
+			Identifier* typeName = (Identifier*)member->operand;
+			Symbol* symbol = getIdentifierSymbol(tc->globalScope, typeName);
+			SnekAssert(symbol);
+
+			if (symbol->declaration->type == NODE_ENUM)
+			{
+				Enum* enum_ = &symbol->declaration->enum_;
+				return member->inferredType = enum_->enumType;
+			}
+			else
+			{
+				SnekAssert(false);
+			}
+		}
+		else
+		{
+			SnekAssert(false);
+		}
+	}
+
 	if (Symbol* symbol = resolveSymbol(tc, member->name))
 	{
 		if (symbol->file == tc->file->handle)
@@ -2032,65 +2114,30 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 		}
 	}
 
-	if (operandType->typeKind == TYPE_POINTER)
-		operandType = operandType->pointer.elementType;
-
-	int fieldID = getFieldIndex(tc, operandType, member->name, member->operand);
-	member->index = fieldID;
-
 	if (operandType->typeKind == TYPE_STRUCT)
 	{
-		if (fieldID == -1)
-		{
-			error(tc, member->name, "Undefined struct field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
-			return member->inferredType = &tc->types->errorType;
-		}
-		return member->inferredType = operandType->struct_.fieldTypes[fieldID];
+		error(tc, member->name, "Undefined struct field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
+		return member->inferredType = &tc->types->errorType;
 	}
 	else if (operandType->typeKind == TYPE_UNION)
 	{
-		if (fieldID == -1)
-		{
-			error(tc, member->name, "Undefined union field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
-			return member->inferredType = &tc->types->errorType;
-		}
-		return member->inferredType = operandType->union_.fieldTypes[fieldID];
+		error(tc, member->name, "Undefined union field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
+		return member->inferredType = &tc->types->errorType;
 	}
 	else if (operandType->typeKind == TYPE_STRING)
 	{
-		if (fieldID == 0)
-			return member->inferredType = getPointerType(tc->types, &tc->types->primitiveTypes[TYPE_INT8], tc->file);
-		else if (fieldID == 1)
-			return member->inferredType = &tc->types->primitiveTypes[TYPE_UINT64];
-		else
-		{
-			error(tc, member->name, "Undefined string field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
-			return member->inferredType = &tc->types->errorType;
-		}
+		error(tc, member->name, "Undefined string field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
+		return member->inferredType = &tc->types->errorType;
 	}
 	else if (operandType->typeKind == TYPE_ARRAY)
 	{
-		if (fieldID == 0)
-			return member->inferredType = getPointerType(tc->types, operandType->array.elementType, tc->file);
-		else if (fieldID == 1)
-			return member->inferredType = &tc->types->primitiveTypes[TYPE_UINT64];
-		else
-		{
-			error(tc, member->name, "Undefined array field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
-			return member->inferredType = &tc->types->errorType;
-		}
+		error(tc, member->name, "Undefined array field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
+		return member->inferredType = &tc->types->errorType;
 	}
 	else if (operandType->typeKind == TYPE_ANY)
 	{
-		if (fieldID == 0)
-			return member->inferredType = getPointerType(tc->types, &tc->types->primitiveTypes[TYPE_VOID], tc->file);
-		else if (fieldID == 1)
-			return member->inferredType = &tc->types->primitiveTypes[TYPE_INT32];
-		else
-		{
-			error(tc, member->name, "Undefined any field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
-			return member->inferredType = &tc->types->errorType;
-		}
+		error(tc, member->name, "Undefined any field '%.*s.%.*s'", operandType->name.length, operandType->name.ptr, member->name.length, member->name.ptr);
+		return member->inferredType = &tc->types->errorType;
 	}
 	else if (operandType->typeKind == TYPE_TYPE)
 	{
@@ -2108,15 +2155,8 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 		{
 			Enum* enum_ = &symbol->declaration->enum_;
 
-			if (fieldID != -1)
-			{
-				return member->inferredType = enum_->enumType;
-			}
-			else
-			{
-				error(tc, member->name, "Undefined enum value '%.*s'", member->name.length, member->name.ptr);
-				return member->inferredType = &tc->types->errorType;
-			}
+			error(tc, member->name, "Undefined enum value '%.*s'", member->name.length, member->name.ptr);
+			return member->inferredType = &tc->types->errorType;
 		}
 		else
 		{
@@ -2238,46 +2278,62 @@ static bool tryResolveFunctionCallOperand(TypeChecker* tc, Expression* operand, 
 	{
 		MemberAccess* member = (MemberAccess*)operand;
 
+		if (member->operand->type == NODE_IDENTIFIER && !resolveSymbol(tc, ((Identifier*)member->operand)->name))
+		{
+			File* functionNameSpace = nullptr;
+			if (member->operand->type == NODE_IDENTIFIER)
+			{
+				Identifier* nameSpace = (Identifier*)member->operand;
+				functionNameSpace = getDependencyByModuleName(tc->file, nameSpace->name);
+			}
+
+			if (functionNameSpace)
+			{
+				if (Symbol* symbol = resolveSymbol(tc, member->name))
+				{
+					if (symbol->type == SYMBOL_FUNCTION_SET)
+					{
+						for (int i = 0; i < symbol->functionSet.count; i++)
+						{
+							Function* overload = symbol->functionSet.overloads[i].declaration;
+
+							if (fileHasFunction(functionNameSpace, overload))
+							{
+								member->resolvedSymbol = symbol;
+								member->functionOverloadID = i;
+								member->functionNameSpace = functionNameSpace->handle;
+								member->inferredType = overload->functionType;
+								member->isGeneric = overload->isGeneric;
+								return true;
+
+								/*
+								if (symbol->file == tc->file->handle)
+									member->resolvedSymbol = symbol;
+								member->resolvedSymbolHandle = getSymbolHandle(tc, symbol);
+								member->functionOverloadID = i;
+								member->functionNameSpace = functionNameSpace->handle;
+								return member->inferredType = overload->functionType;
+								*/
+							}
+						}
+					}
+				}
+			}
+		}
+
 		if (Symbol* symbol = resolveSymbol(tc, member->name))
 		{
 			if (symbol->type == SYMBOL_FUNCTION_SET)
 			{
-				File* functionNameSpace = nullptr;
-				if (member->operand->type == NODE_IDENTIFIER)
+				if (symbol->functionSet.count == 1)
 				{
-					Identifier* nameSpace = (Identifier*)member->operand;
-					functionNameSpace = getDependencyByModuleName(tc->file, nameSpace->name);
-				}
-
-				if (functionNameSpace)
-				{
-					for (int i = 0; i < symbol->functionSet.count; i++)
-					{
-						Function* overload = symbol->functionSet.overloads[i].declaration;
-
-						if (fileHasFunction(functionNameSpace, overload))
-						{
-							if (symbol->file == tc->file->handle)
-								member->resolvedSymbol = symbol;
-							member->resolvedSymbolHandle = getSymbolHandle(tc, symbol);
-							member->functionOverloadID = i;
-							member->functionNameSpace = functionNameSpace->handle;
-							return member->inferredType = overload->functionType;
-						}
-					}
+					Type* type = resolveMemberAccess(tc, member, false, 0, nullptr, isGeneric, genericArgs, numGenericArgs);
+					if (type != getErrorType(tc->types))
+						return true;
 				}
 				else
 				{
-					if (symbol->functionSet.count == 1)
-					{
-						Type* type = resolveMemberAccess(tc, member, false, 0, nullptr, isGeneric, genericArgs, numGenericArgs);
-						if (type != getErrorType(tc->types))
-							return true;
-					}
-					else
-					{
-						// maybe try exclude some overloads by looking at expression nodes?
-					}
+					// maybe try exclude some overloads by looking at expression nodes?
 				}
 			}
 		}
@@ -2343,8 +2399,10 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 	{
 		if (expectedType && expectedType->typeKind == TYPE_POINTER)
 			return expression->inferredType = expectedType;
+		else if (expectedType && expectedType->typeKind == TYPE_STRING)
+			return expression->inferredType = expectedType;
 		else
-			return expression->inferredType = getPointerType(tc->types, &tc->types->primitiveTypes[TYPE_UINT8], tc->file);
+			return expression->inferredType = getPointerType(tc->types, &tc->types->primitiveTypes[TYPE_VOID], tc->file);
 	}
 	else if (expression->type == NODE_SIZEOF)
 	{
@@ -2748,6 +2806,7 @@ static Type* resolveExpression(TypeChecker* tc, Expression* expression, Type* ex
 			else if (functionCall->expression->type == NODE_MEMBER_ACCESS)
 			{
 				MemberAccess* member = (MemberAccess*)functionCall->expression;
+
 				resolveMemberAccess(tc, member, true, functionCall->numArgs, functionCall->args, false, nullptr, 0);
 				if (Symbol* symbol = getMemberAccessSymbol(tc->globalScope, member))
 				{
@@ -3674,13 +3733,6 @@ void symbolResolution(TypeChecker* tc, File* file)
 
 		function->scope = pushScope(tc);
 
-		function->functionType = resolveFunctionType(tc, function, file);
-
-		if (function->storage & (STORAGE_NOMANGLE | STORAGE_DLLEXPORT | STORAGE_DLLIMPORT | STORAGE_EXTERN))
-			function->mangledName = copy(function->name);
-		else
-			function->mangledName = mangleFunctionName(tc->types, function->name, function->functionType, false, nullptr, 0, file, &file->arena);
-
 		for (int j = 0; j < function->numParams; j++)
 		{
 			if (function->params[j])
@@ -3688,6 +3740,13 @@ void symbolResolution(TypeChecker* tc, File* file)
 				insertSymbol(&function->scope->symbols, function->params[j]->name, SYMBOL_VARIABLE, (Node*)function->params[j], file->handle);
 			}
 		}
+
+		function->functionType = resolveFunctionType(tc, function, file);
+
+		if (function->storage & (STORAGE_NOMANGLE | STORAGE_DLLEXPORT | STORAGE_DLLIMPORT | STORAGE_EXTERN))
+			function->mangledName = copy(function->name);
+		else
+			function->mangledName = mangleFunctionName(tc->types, function->name, function->functionType, false, nullptr, 0, file, &file->arena);
 
 		if (compareString(function->name, "main"))
 		{

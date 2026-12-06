@@ -811,6 +811,7 @@ bool isLValue(Scope* globalScope, Expression* expression);
 bool constantFold(Scope* globalScope, Expression* expression, int64_t* value);
 
 void resetExpression(Expression** ref);
+void resetFunction(Function* function);
 void resetAST(AST* ast);
 
 void traverseAST(AST* ast, ASTVisitor_t visitor, void* userPtr);

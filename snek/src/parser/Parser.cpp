@@ -508,7 +508,7 @@ static TypeNode* parseBasicType(Parser* parser, bool identifierAfter)
 				next = nextIs(parser, ',');
 				if (next) nextToken(parser); // ,
 			}
-			
+
 			expectToken(parser, '>');
 
 			end = parser->lastTokenEnd;
@@ -2684,48 +2684,61 @@ Macro* parseMacro(Parser* parser, uint32_t storage, int start)
 	return macro;
 }
 
-Import* parseImport(Parser* parser, uint32_t storage, int start)
+bool parseImports(Parser* parser, uint32_t storage, int start, Import* imports[], int& numImports)
 {
 	nextToken(parser); // import
 
 	Token identifier;
-	if (!nextIs(parser, TOKEN_IDENTIFIER) && !nextIsKeyword(parser))
+	if (!nextIsKeywordOrIdentifier(parser))
 	{
 		expectToken(parser, TOKEN_IDENTIFIER);
-		return nullptr;
+		return false;
 	}
 
-	identifier = nextToken(parser);
+	bool next = true;
 
-	Import* import_ = parser->arena->alloc<Import>();
-	initNode((Node*)import_, NODE_IMPORT, start);
-
-	int mark = parser->scratch->mark();
-
-	parser->scratch->add(getTokenString(identifier, parser->file));
-
-	while (nextIs(parser, '.'))
+	while (next)
 	{
-		nextToken(parser);
-
-		Token identifier;
-		if (!nextIs(parser, TOKEN_IDENTIFIER) && !nextIsKeyword(parser))
-			break;
-
+		if (!nextIsKeywordOrIdentifier(parser))
+			return false;
 		identifier = nextToken(parser);
 
+		Import* import_ = parser->arena->alloc<Import>();
+		initNode((Node*)import_, NODE_IMPORT, start);
+
+		int mark = parser->scratch->mark();
+
 		parser->scratch->add(getTokenString(identifier, parser->file));
+
+		while (nextIs(parser, '.'))
+		{
+			nextToken(parser);
+
+			Token identifier;
+			if (!nextIs(parser, TOKEN_IDENTIFIER) && !nextIsKeyword(parser))
+				break;
+
+			identifier = nextToken(parser);
+
+			parser->scratch->add(getTokenString(identifier, parser->file));
+		}
+
+		import_->path = copyFromScratchBuffer<StringView>(parser, mark, &import_->pathCount);
+
+		parser->scratch->release(mark);
+
+		next = nextIs(parser, ',');
+		if (next)
+			nextToken(parser);
+		else
+			expectToken(parser, ';');
+
+		import_->end = parser->lastTokenEnd;
+
+		imports[numImports++] = import_;
 	}
 
-	import_->path = copyFromScratchBuffer<StringView>(parser, mark, &import_->pathCount);
-
-	parser->scratch->release(mark);
-
-	expectToken(parser, ';');
-
-	import_->end = parser->lastTokenEnd;
-
-	return import_;
+	return true;
 }
 
 void parseFile(Parser* parser, AST* ast)
@@ -2803,10 +2816,15 @@ void parseFile(Parser* parser, AST* ast)
 		}
 		else if (token.type == TOKEN_IMPORT)
 		{
-			if (Import* import = parseImport(parser, storage, start))
+			Import* imports[64];
+			int numImports = 0;
+			if (parseImports(parser, storage, start, imports, numImports))
 			{
-				parser->scratch->add((Node*)import);
-				ast->numImports++;
+				for (int i = 0; i < numImports; i++)
+				{
+					parser->scratch->add((Node*)imports[i]);
+					ast->numImports++;
+				}
 			}
 		}
 		else if (TypeNode* type = parseType(parser, true))

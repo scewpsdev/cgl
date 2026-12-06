@@ -20,7 +20,7 @@ void resetCodeBuffer(CodeBuffer* buffer)
 	buffer->count = 0;
 }
 
-static void reserve(CodeBuffer* buffer, int size)
+void reserve(CodeBuffer* buffer, int size)
 {
 	if (buffer->count + size > buffer->capacity)
 	{
