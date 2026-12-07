@@ -147,6 +147,15 @@ void* alloca(SIZE_T size) {
     return result;
 }
 
+// needed for 64 bit floating point to unsigned integer casts
+unsigned long long __fixunsdfdi(double a) {
+    if (a < 0.0) return 0;
+    if (a >= 9223372036854775808.0) {
+        return (unsigned long long)(long long)(a - 9223372036854775808.0) + 0x8000000000000000ULL;
+    }
+    return (unsigned long long)(long long)a;
+}
+
 unsigned long long cstrl(const char* str) {
     unsigned long long len = 0;
     while (str[len])

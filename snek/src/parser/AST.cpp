@@ -1796,6 +1796,18 @@ static Expression* copyExpression(Expression* expression, Arena* arena)
 			copy->arg = copyExpression(arraySubscript->arg, arena);
 		return copy;
 	}
+	else if (expression->type == NODE_ARRAY_SLICE)
+	{
+		ArraySlice* arraySlice = (ArraySlice*)expression;
+		ArraySlice* copy = arena->copy(arraySlice);
+		if (arraySlice->operand)
+			copy->operand = copyExpression(arraySlice->operand, arena);
+		if (arraySlice->low)
+			copy->low = copyExpression(arraySlice->low, arena);
+		if (arraySlice->high)
+			copy->high = copyExpression(arraySlice->high, arena);
+		return copy;
+	}
 	else if (expression->type == NODE_MEMBER_ACCESS)
 	{
 		MemberAccess* memberAccess = (MemberAccess*)expression;
