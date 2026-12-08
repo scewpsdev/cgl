@@ -118,7 +118,10 @@ uint64_t hashType(Type* type)
 	{
 	case TYPE_STRUCT:
 		if (type->struct_.name.length)
-			h = (h ^ hash(type->struct_.name)) * 1099511628211ULL;
+		{
+			h = (h ^ hash(type->name)) * 1099511628211ULL;
+			h = (h ^ type->struct_.file->handle) * 1099511628211ULL;
+		}
 		for (int i = 0; i < type->struct_.numFields; i++)
 			h = (h ^ type->struct_.fieldTypes[i]->hash) * 1099511628211ULL;
 		if (type->struct_.isGenericInstance)
@@ -130,7 +133,10 @@ uint64_t hashType(Type* type)
 		break;
 	case TYPE_UNION:
 		if (type->union_.name.length)
-			h = (h ^ hash(type->union_.name)) * 1099511628211ULL;
+		{
+			h = (h ^ hash(type->name)) * 1099511628211ULL;
+			//h = (h ^ type->union_.file->handle) * 1099511628211ULL;
+		}
 		for (int i = 0; i < type->union_.numFields; i++)
 			h = (h ^ type->union_.fieldTypes[i]->hash) * 1099511628211ULL;
 		break;
@@ -487,6 +493,17 @@ static void mangleType(char* buffer, Type* type);
 
 static void mangleStructType(char* buffer, Type* type)
 {
+	File* file = type->struct_.file;
+	int len = sprintf(buffer, "%s", file->localPath);
+	for (int i = 0; i < len; i++)
+	{
+		if (buffer[i] == '/')
+			buffer[i] = '_';
+		else if (buffer[i] == '.')
+			buffer[i] = '\0';
+	}
+	strcat(buffer, "_");
+
 	strcat(buffer, "S");
 	if (type->struct_.name.length)
 		strncat(buffer, type->struct_.name.ptr, type->struct_.name.length);
@@ -556,7 +573,7 @@ static void mangleType(char* buffer, Type* type)
 		strcat(buffer, "st");
 		break;
 	case TYPE_STRUCT:
-		mangleStructType(buffer, type);
+		mangleStructType(buffer + strlen(buffer), type);
 		break;
 	case TYPE_UNION:
 		strcat(buffer, "U");
@@ -868,6 +885,7 @@ Type* createNamedStructType(File* file, StringView name, Struct* declaration)
 	Type key = {};
 	key.typeKind = TYPE_STRUCT;
 	key.struct_.name = name;
+	key.struct_.file = file;
 
 	TypeTable* typeTable = &file->typeTable;
 	Arena* arena = &file->arena;

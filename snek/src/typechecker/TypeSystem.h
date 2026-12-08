@@ -33,6 +33,7 @@ struct Type
 			Type** genericArgs;
 			int numGenericArgs;
 			Struct* declaration;
+			File* file;
 		} struct_;
 
 		struct {
