@@ -1425,17 +1425,24 @@ Expression* parsePostfixOperator(Parser* parser, int precedence)
 			{
 				int mark = parser->scratch->mark();
 
+				bool valid = true;
 				bool next = !nextIs(parser, '>');
 				while (hasNext(parser) && next)
 				{
 					TypeNode* arg = parseType(parser, false);
+					if (!arg)
+					{
+						valid = false;
+						break;
+					}
+
 					parser->scratch->add(arg);
 
 					next = nextIs(parser, ',');
 					if (next) nextToken(parser); // ,
 				}
 
-				if (!nextIs(parser, '>'))
+				if (!valid || !nextIs(parser, '>'))
 				{
 					rewind(parser, start);
 					parser->scratch->release(mark);

@@ -2057,6 +2057,7 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 			member->functionOverloadID = bestOverload;
 			member->isGeneric = function->isGeneric;
 
+			Type* inferredGenericArgs[64] = {};
 			if (function->isGeneric && !isGeneric)
 			{
 				if (hasArgs)
@@ -2070,7 +2071,6 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 						tc->scratch->add(args[i]);
 					}
 
-					Type* inferredGenericArgs[64] = {};
 					if (typeInferGenericFunctionArgs(tc, function, tc->scratch->getData<Expression*>(mark), numArgs + 1, true, inferredGenericArgs))
 					{
 						genericArgs = inferredGenericArgs;
@@ -2078,7 +2078,9 @@ static Type* resolveMemberAccess(TypeChecker* tc, MemberAccess* member, bool has
 					}
 					else
 					{
-						SnekAssert(false);
+						error(tc, (Node*)member, "Could not type infer all arguments");
+						tc->scratch->release(mark);
+						return member->inferredType = getErrorType(tc->types);
 					}
 
 					tc->scratch->release(mark);
