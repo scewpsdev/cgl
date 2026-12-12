@@ -1502,6 +1502,8 @@ Expression* parsePostfixOperator(Parser* parser, int precedence)
 
 				expression = op;
 			}
+
+			start = parser->cursor;
 		}
 
 		return expression;
